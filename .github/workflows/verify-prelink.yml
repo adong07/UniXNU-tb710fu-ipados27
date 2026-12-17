@@ -32,13 +32,18 @@ jobs:
           sudo apt-get install -y -qq device-tree-compiler
           mkdir -p out
           python3 - <<'PY'
-          import os, pathlib, struct, sys
+          import os, pathlib, sys
           os.environ['UNIXNU_UNIQUE_CHIP_ID'] = '91ee1fd5'
           sys.path.insert(0, str(pathlib.Path('core/scripts').resolve()))
           from unixnu.cli import parser as cli_parser
           from unixnu.config import Context
           from unixnu.devicetree import compile_hardware, generate
           ctx = Context(cli_parser().parse_args(['status', '-D', 'device', '--os', '27']))
+          # Fix unquoted kern.maxvnodes in JerkGPF board.toml -> flat key "kern.maxvnodes"
+          du = ctx.board.get('adt', {}).get('defaults', {}).get('u32', {})
+          if isinstance(du.get('kern'), dict):
+              val = du.pop('kern').get('maxvnodes', 32768)
+              du['kern.maxvnodes'] = val
           dtb = compile_hardware(ctx)
           adt = generate(dtb, ctx.board, unique_chip_id='91ee1fd5', data=True, trust=True, addon=True, root_policies=True)
           pathlib.Path('out/kernel.macho.adt').write_bytes(adt)
