@@ -192,7 +192,7 @@ BUILDID_STRING = "tb710fu-clean-development"
 # CAPACITY ceiling userdata.build checks, not the size of the produced image.
 [userdata]
 first_lba = 5105064
-last_lba = 30150650
+last_lba = 61390842
 lba_bytes = 4096
 
 # The ipados-27.0.1-24A446 profile provides [userdata] windows (OS, SystemOS)
