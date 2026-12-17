@@ -1,0 +1,12 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,6 +6,9 @@
+ #define _PEXPERT_ARM_BCM2837_H
+ 
+ #define NO_MONITOR 1
++#ifndef __ARM_ARCH_8_2__
++#define __ARM_ARCH_8_2__ 1
++#endif
+ #define NO_ECORE 1
+ 
+ #define BCM2837
