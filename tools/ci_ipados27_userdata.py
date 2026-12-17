@@ -171,6 +171,7 @@ def main() -> None:
         base = td_path / "base.dbr"
         packed_ramdisk.pack(raw, base)
         grown = td_path / "grown.dbr"
+        (core / "build").mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [sys.executable, str(core / "scripts/seed-data-grow.py"), "--gib", str(args.gib), str(base), str(grown)],
             cwd=core, check=True,
