@@ -1,31 +1,24 @@
 name: TB710FU iPadOS 27 userdata root (backup path)
 
-# BACKUP ONLY — not triggered while the local Linux builder works.
-# This is the macOS fallback for the one step that the UniXNU script marks as
-# Darwin-only (scripts/unixnu/ipsw.py:340 AEA decrypt). The current local Linux
-# builder already solves AEA with blacktop/ipsw v3.1.758 (pure Go), so this
-# workflow is kept ready but idle. See 00-基线盘点与delta清单.md.
-#
-# One-job macOS build for the ~14.5 GiB iPadOS 27 (24A446) userdata root image.
-# It does not run kernel build / strict prelink / payload.
-
 on:
   workflow_dispatch:
     inputs:
       core_ref:
-        description: UniXNU core commit or branch
+        description: UniXNU core commit
         type: string
-        # 7b12379 includes f383c9f: 4K PAGE_SHIFT guard, window-outside-memory,
-        # dyld shared-region lazy-COW — the fixes the 12-07 report asked for.
-        default: 7b12379
+        default: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
       unique_chip_id:
-        description: platform seed of THIS device (never stored in the repo)
+        description: platform seed of THIS device (hex)
         type: string
-        default: '2d18c33177e5f39f'
-      ipsw_url:
-        description: Optional IPSW URL; empty uses the profile remote
+        default: '91ee1fd5'
+      data_gib:
+        description: Data volume logical size in GiB
         type: string
-        default: ''
+        default: '64'
+      volume_uuid:
+        description: Fixed APFS Data volume UUID matching kernel defconfig
+        type: string
+        default: '547160A0-D02C-4DBE-A52E-8533A76FE214'
 
 permissions:
   contents: read
@@ -37,13 +30,14 @@ concurrency:
 
 jobs:
   userdata:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 180
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      JOBS: 8
+      JOBS: 6
       OS_PROFILE: 27
       UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - name: Check out device sources
         uses: actions/checkout@v4
@@ -61,64 +55,120 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.13'
 
-      - name: Install macOS host tools
+      - name: Install macOS host tools (zero-brew)
         run: |
-          brew install mtools zstd blacktop/tap/ipsw
-          ok=1
-          for t in python3 mformat mcopy zstd hdiutil ipsw; do
-            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
-          done
-          test -x /usr/bin/aea || { echo "missing /usr/bin/aea"; ok=0; }
-          [ "$ok" = 1 ] || exit 1
-          echo "host tools OK"
+          set -euo pipefail
+          mkdir -p /tmp/tools-bin
+          curl -fSL -o /tmp/ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/tools-bin ipsw
+          rm -f /tmp/ipsw.tar.gz
+          chmod +x /tmp/tools-bin/ipsw
+          echo "/tmp/tools-bin" >> "$GITHUB_PATH"
+          export PATH="/tmp/tools-bin:$PATH"
+          if ! command -v zstd >/dev/null; then
+            python3 -m pip install --quiet zstandard
+          fi
+          for t in python3 hdiutil ipsw; do command -v "$t" || exit 1; done
+          test -x /usr/bin/aea
+          df -h .
+          echo "host tools OK (zero-brew!)"
 
-      - name: Build iPadOS 27 userdata root image
+      - name: Build iPadOS 27 userdata root image and 64 GiB Data seed
         working-directory: device
         env:
           CORE: ${{ github.workspace }}/UniXNU
-          IPSW_URL: ${{ inputs.ipsw_url }}
         run: |
           set -euo pipefail
           python3 "$CORE/unixnu" defconfig tb710fu_ipados27_defconfig -D . --os "$OS_PROFILE"
-          ARGS=(--os "$OS_PROFILE" -D . -j "$JOBS")
-          if [ -n "$IPSW_URL" ]; then
-            ARGS+=(--ipsw "$IPSW_URL")
-          fi
-          python3 "$CORE/unixnu" build userdata "${ARGS[@]}"
+          python3 "$CORE/unixnu" build userdata --os "$OS_PROFILE" -D . -j "$JOBS"
           OUT="$CORE/out/tb710fu/ipados-27.0.1-24A446/tb710fu_ipados27"
           ls -lh "$OUT/userdata"
-          python3 - "$OUT/userdata/userdata-root.json" <<'PY'
-          import json, sys
-          p = sys.argv[1]
-          d = json.load(open(p))
-          keys = ('version', 'imageBytes', 'image_bytes', 'windows', 'manifest')
-          print(json.dumps({k: d.get(k) for k in keys}, indent=2)[:4000])
+          cat "$OUT/userdata/userdata-root.json"
+
+          # Reuse already-extracted OS disk image from core/out/ipsw/24A446/ to build data.dbr!
+          OS_DMG=$(python3 - "$CORE" <<'PY' | tail -n 1
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / 'scripts'))
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(cli_parser().parse_args(['status', '-D', '.', '--os', '27']))
+          print(Ipsw(ctx).disk_image('OS'))
           PY
+          )
+          echo "Reusing OS DMG: $OS_DMG"
+          test -f "$OS_DMG"
+          mkdir -p ../meta ../parts
+          python3 tools/ci_ipados27_userdata.py \
+            --core "$CORE" \
+            --os-image "$OS_DMG" \
+            --out-dir ../meta \
+            --gib "${{ inputs.data_gib }}" \
+            --volume-uuid "${{ inputs.volume_uuid }}"
 
-      - name: Stage artifacts
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          OUT=UniXNU/out/tb710fu/ipados-27.0.1-24A446/tb710fu_ipados27
-          cp "$OUT/userdata/userdata-root.json" artifacts/
-          zstd -T0 -3 --sparse "$OUT/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
-          ls -lh artifacts
+          cp "$OUT/userdata/userdata-root.json" ../meta/
+          # Also copy IPSW trust caches if present
+          find "$CORE/out/ipsw/24A446" -maxdepth 3 -type f \( -iname '*trustcache*' -o -iname '*.im4p' \) -exec cp {} ../meta/ \; || true
 
-      - name: Upload root image JSON
+          # Compress userdata-root.img and split into 4 parts for fast 48-thread download
+          if command -v zstd >/dev/null; then
+            zstd -T0 -3 --sparse "$OUT/userdata/userdata-root.img" -o /tmp/userdata-root.img.zst
+          else
+            python3 - "$OUT/userdata/userdata-root.img" /tmp/userdata-root.img.zst <<'PY'
+          import sys, zstandard
+          cctx = zstandard.ZstdCompressor(level=3, threads=-1)
+          with open(sys.argv[1], 'rb') as fin, open(sys.argv[2], 'wb') as fout:
+              cctx.copy_stream(fin, fout)
+          PY
+          fi
+          rm -f "$OUT/userdata/userdata-root.img"
+          ZSZ=$(stat -f%z /tmp/userdata-root.img.zst)
+          PART_SZ=$(( (ZSZ + 3) / 4 ))
+          split -b "$PART_SZ" /tmp/userdata-root.img.zst ../parts/userdata-root.img.zst.part-
+          rm -f /tmp/userdata-root.img.zst
+          (cd ../parts && shasum -a 256 userdata-root.img.zst.part-* > ../meta/root-parts.sha256)
+          ls -lh ../meta ../parts
+          cat ../meta/root-parts.sha256
+
+      - name: Upload seed and userdata metadata
         uses: actions/upload-artifact@v4
         with:
-          name: tb710fu-ipados27-userdata-json
-          path: artifacts/userdata-root.json
+          name: tb710fu-ipados27-seed-meta
+          path: meta/
           compression-level: 0
           retention-days: 7
 
-      - name: Upload root image
+      - name: Upload userdata part aa
         uses: actions/upload-artifact@v4
         with:
-          name: tb710fu-ipados27-userdata-img
-          path: artifacts/userdata-root.img.zst
+          name: tb710fu-ipados27-userdata-part-aa
+          path: parts/userdata-root.img.zst.part-aa
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload userdata part ab
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-ipados27-userdata-part-ab
+          path: parts/userdata-root.img.zst.part-ab
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload userdata part ac
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-ipados27-userdata-part-ac
+          path: parts/userdata-root.img.zst.part-ac
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload userdata part ad
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-ipados27-userdata-part-ad
+          path: parts/userdata-root.img.zst.part-ad
           compression-level: 0
           retention-days: 7
 
