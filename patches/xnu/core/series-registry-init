@@ -82,3 +82,4 @@
 0066-tb710fu-smp-sheng-dyld-pager-16k.patch
 0067-tb710fu-smp-sheng-exit-triage.patch
 0068-tb710fu-smp-sheng-gpu-sandbox-grants.patch
+0069-tb710fu-arm64e-lse-atomics.patch
