@@ -1,68 +1,24 @@
-name: TB710FU iPadOS 27 kernel + strict prelink
+name: TB710FU 24A446 input experiment
 
-# Official macOS path for the iPadOS 27 (24A446) port. The local Linux builder
-# proved the patch set applies and XNU compiles (529 sources, 0 failures) but
-# hit sandbox utime/delete restrictions and a bootstrap link.filelist cycle;
-# this workflow uses the verified macOS toolchain instead.
-#
-# Two-stage Data UUID binding (runtime.py:bind_seed):
-#   stage 1: build kernel with the bootstrap UUID in defconfig;
-#            prelink --init-data generates the real Data seed and rewrites
-#            out/.../.config with its true UUID.
-#   stage 2: rebuild kernel using the rewritten .config (NO defconfig re-run,
-#            which would overwrite the bound UUID); prelink --data-ramdisk.
-
+# Preserve the checked-in Data binding. This job builds only the kernel and test reports.
 on:
   workflow_dispatch:
     inputs:
       core_ref:
-        description: UniXNU core commit (MUST match device upstream.lock.json revision)
         type: string
-        # The device source-storage archive checks framework revision against
-        # upstream.lock.json. Use the locked commit; the lazy-COW fix (f383c9f)
-        # is a separate single-variable upgrade AFTER this baseline builds.
-        default: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+        default: '0c1bac3d51a3009dca1708b15a5198f4b43d057a'
       data_mount:
-        description: >-
-          first-light: ON builds the shipping kernel, which has CONFIG_XNU_OWNER_DATA_MOUNT=y
-          and therefore REFUSES to package without a Data seed (and a seed needs macOS
-          hdiutil plus an IPSW OS mount). OFF strips that option for one diagnostic run:
-          the kernel then builds and packages with no seed, boots, prints to the CDC
-          console and cannot reach userspace. Use OFF only to prove the kernel runs.
         type: choice
-        options: ['on', 'off']
-        default: 'off'
-      unique_chip_id:
-        description: >-
-          Platform seed of THIS device (device property, not a secret).
-          Required only when data_seed=full. No value is committed or recoverable
-          from either repo, and a wrong seed makes the owner-Data volume
-          unreadable, so it is never guessed. Keep it in a repository secret.
-        type: string
-        required: false
-        default: ''
-      data_seed:
-        description: >-
-          verify = one kernel build + one prelink, NO Data seed, so the run
-          proves the pipeline (kernel.macho produced, its size measured) without
-          the device seed; the images are NOT flashable. full = the two-stage
-          Data UUID binding, which needs unique_chip_id and produces the images
-          that may be flashed.
-        type: choice
-        options:
-          - verify
-          - full
-        default: verify
-      gpu_addon:
-        description: >-
-          Build the iPadOS 27 NativeAdrenoMetal/Turnip addon in the same runner
-          and upload it with the kernel. The plugin bundle is built for
-          arm64e-apple-ios27.0 and packed with the v55 Gpu/Firmware entries.
-        type: choice
-        options:
-          - 'on'
-          - 'off'
+        options: ['on']
         default: 'on'
+      data_seed:
+        type: choice
+        options: ['verify']
+        default: 'verify'
+      gpu_addon:
+        type: choice
+        options: ['off']
+        default: 'off'
 
 permissions:
   contents: read
@@ -74,7 +30,7 @@ concurrency:
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
-  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
   OS_PROFILE: 27
 
 defaults:
@@ -83,7 +39,7 @@ defaults:
 
 jobs:
   kernel:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 180
     env:
       # prepare-xnu-source.py sends this to GitHub hosts only; anonymous API
@@ -92,7 +48,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - name: Require the existing volume configuration and no device input
-        if: inputs.core_ref != '0c1bac3d51a3009dca1708b15a5198f4b43d057a' || inputs.data_mount != 'on' || inputs.data_seed != 'verify' || inputs.gpu_addon != 'off' || inputs.unique_chip_id != ''
+        if: inputs.core_ref != '0c1bac3d51a3009dca1708b15a5198f4b43d057a' || inputs.data_mount != 'on' || inputs.data_seed != 'verify' || inputs.gpu_addon != 'off'
         run: exit 1
 
       - name: Check out device project
@@ -100,6 +56,15 @@ jobs:
         with:
           path: device
           persist-credentials: false
+
+      - name: Select the newest installed Xcode 26 on the Intel builder
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          test -x "$xcode/Contents/Developer/usr/bin/xcodebuild"
+          export DEVELOPER_DIR="$xcode/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Run portable TB710FU input tests
         working-directory: device
@@ -118,37 +83,145 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install host tools
+      - name: Install prebuilt LLVM 19.1.7 (keg-only) and host tools
         run: |
-          # llvm is keg-only: build-sheng-source-storage.py needs llvm-objcopy at
-          # /opt/homebrew/opt/llvm/bin, and $GITHUB_PATH only affects later steps,
-          # so also export PATH here.
-          # Homebrew on the hosted runner fails transiently (two consecutive runs
-          # stopped in this step on 2026-12-14 with no kernel work done), so retry
-          # the install instead of burning a whole run on a package-manager hiccup.
-          for attempt in 1 2 3; do
-            if brew install mtools zstd llvm blacktop/tap/ipsw >"$RUNNER_TEMP/brew.log" 2>&1; then break; fi
-            echo "brew install failed (attempt $attempt/3), retrying in 20s"
-            cat "$RUNNER_TEMP/brew.log" || true
-            brew update-reset >/dev/null 2>&1 || true
-            sleep 20
-          done
-          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
-          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
-          for t in python3 mformat mcopy zstd ipsw llvm-objcopy; do command -v "$t" || exit 1; done
-          echo "host tools OK"
+          set -euo pipefail
+          curl -fSL -o /tmp/llvm19.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz
+          mkdir -p /tmp/llvm19 /usr/local/opt /tmp/tools-bin
+          tar -xf /tmp/llvm19.tar.xz -C /tmp/llvm19 --strip-components=1
+          rm -f /tmp/llvm19.tar.xz
+          # Wrap llvm-objcopy to add Mach-O --globalize-symbol support (LLVM 20+ feature) on LLVM 19.1.7!
+          mv /tmp/llvm19/bin/llvm-objcopy /tmp/llvm19/bin/llvm-objcopy.real
+          cat <<'WRAPPER' > /tmp/llvm19/bin/llvm-objcopy
+          #!/usr/bin/env python3
+          import struct, subprocess, sys
+          from pathlib import Path
 
-      # The hosted runner's Homebrew is the only external dependency that has
-      # stopped this workflow (three runs on 2026-12-14); the job log is not
-      # reachable from the build host, so the installer's own output travels as
-      # an artifact whenever this step fails.
-      - name: Upload brew log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: brew-log
-          path: ${{ runner.temp }}/brew.log
-          if-no-files-found: ignore
+          REAL = "/tmp/llvm19/bin/llvm-objcopy.real"
+          argv = sys.argv[1:]
+          globalize = []
+          clean_args = []
+          i = 0
+          while i < len(argv):
+              a = argv[i]
+              if a.startswith("--globalize-symbol="):
+                  globalize.append(a.split("=", 1)[1])
+              elif a == "--globalize-symbol" and i + 1 < len(argv):
+                  globalize.append(argv[i + 1])
+                  i += 1
+              else:
+                  clean_args.append(a)
+              i += 1
+
+          subprocess.run([REAL] + clean_args, check=True)
+          if not globalize:
+              sys.exit(0)
+
+          # Output path is the last positional argument
+          pos = [a for a in clean_args if not a.startswith("-")]
+          out_path = Path(pos[-1])
+          buf = bytearray(out_path.read_bytes())
+          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<IIIIIIII", buf, 0)
+          if magic != 0xFEEDFACF:
+              sys.exit(0)
+
+          off = 32
+          symtab_cmd = None
+          dysymtab_off = None
+          reloc_ranges = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", buf, off)
+              if cmd == 0x19:  # LC_SEGMENT_64
+                  nsects = struct.unpack_from("<I", buf, off + 64)[0]
+                  soff = off + 72
+                  for _ in range(nsects):
+                      reloff, nreloc = struct.unpack_from("<II", buf, soff + 56)
+                      if nreloc:
+                          reloc_ranges.append((reloff, nreloc))
+                      soff += 80
+              elif cmd == 0x02:  # LC_SYMTAB
+                  symtab_cmd = struct.unpack_from("<IIII", buf, off + 8)
+              elif cmd == 0x0B:  # LC_DYSYMTAB
+                  dysymtab_off = off + 8
+              off += cmdsize
+
+          if not symtab_cmd:
+              sys.exit(0)
+          symoff, nsyms, stroff, strsize = symtab_cmd
+          strtab = bytes(buf[stroff : stroff + strsize])
+          want = set(globalize) | {"_" + s for s in globalize}
+
+          syms = []
+          matched = 0
+          for idx in range(nsyms):
+              n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
+              end = strtab.find(b"\x00", n_strx)
+              name = strtab[n_strx : (end if end != -1 else len(strtab))].decode("utf-8", "replace")
+              if name in want and (n_type & 0xE0) == 0:
+                  n_type = (n_type | 0x01) & ~0x10  # set N_EXT, clear N_PEXT
+                  matched += 1
+              syms.append((idx, n_strx, n_type, n_sect, n_desc, n_value))
+
+          assert matched >= 1, f"Mach-O globalize-symbol: none of {globalize} found in {out_path}"
+
+          locals_l, extdefs_l, undefs_l = [], [], []
+          for s in syms:
+              _, _, n_type, _, _, n_value = s
+              if (n_type & 0xE0) != 0 or (n_type & 0x01) == 0:
+                  locals_l.append(s)
+              elif (n_type & 0x0E) == 0 and n_value == 0:
+                  undefs_l.append(s)
+              else:
+                  extdefs_l.append(s)
+
+          ordered = locals_l + extdefs_l + undefs_l
+          old_to_new = {s[0]: new_i for new_i, s in enumerate(ordered)}
+          for new_i, (_, n_strx, n_type, n_sect, n_desc, n_value) in enumerate(ordered):
+              struct.pack_into("<IBBHQ", buf, symoff + new_i * 16, n_strx, n_type, n_sect, n_desc, n_value)
+
+          if dysymtab_off is not None:
+              struct.pack_into(
+                  "<IIIIII", buf, dysymtab_off,
+                  0, len(locals_l),
+                  len(locals_l), len(extdefs_l),
+                  len(locals_l) + len(extdefs_l), len(undefs_l),
+              )
+
+          for reloff, nreloc in reloc_ranges:
+              for r in range(nreloc):
+                  r_addr, w1 = struct.unpack_from("<iI", buf, reloff + r * 8)
+                  if (w1 >> 27) & 1:  # r_extern == 1
+                      old_sym = w1 & 0xFFFFFF
+                      new_sym = old_to_new[old_sym]
+                      w1 = (w1 & ~0xFFFFFF) | new_sym
+                      struct.pack_into("<iI", buf, reloff + r * 8, r_addr, w1)
+
+          out_path.write_bytes(bytes(buf))
+          WRAPPER
+          chmod +x /tmp/llvm19/bin/llvm-objcopy
+
+          # Keep LLVM 19 keg-only so XNU uses Apple Xcode clang for arm64e LSE/CAS atomics!
+          ln -sfn /tmp/llvm19 /usr/local/opt/llvm
+          ln -sfn /tmp/llvm19 /usr/local/opt/lld
+          ln -sfn /tmp/llvm19/bin/ld.lld /tmp/tools-bin/ld.lld
+          ln -sfn /tmp/llvm19/bin/lld /tmp/tools-bin/lld
+          ln -sfn /tmp/llvm19/bin/llvm-objcopy /tmp/tools-bin/llvm-objcopy
+          python3 -m pip install --quiet ninja
+          if ! command -v unifdef >/dev/null; then
+            curl -fSL https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz | tar -xz -C /tmp
+            make -C /tmp/unifdef-2.12 -j4
+            cp /tmp/unifdef-2.12/unifdef /tmp/tools-bin/unifdef
+          fi
+          curl -fSL -o /tmp/ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/tools-bin ipsw
+          rm -f /tmp/ipsw.tar.gz
+          chmod +x /tmp/tools-bin/ipsw
+          echo "/tmp/tools-bin" >> "$GITHUB_PATH"
+          export PATH="/tmp/tools-bin:$PATH"
+          which clang
+          clang --version | head -n 1
+          for t in python3 ipsw llvm-objcopy ld.lld unifdef; do command -v "$t" || exit 1; done
+          echo "host tools OK (zero-brew!)"
 
       - name: Select config and fetch inputs
         working-directory: core
@@ -159,134 +232,32 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.data_mount }}" = "off" ]; then
-            # first-light variant: no Data volume, so no seed is required and the
-            # 92 MiB payload fits the 96 MiB vendor_boot partition unpacked.
-            python3 - <<'EOF'
-          import pathlib, re
-          path = pathlib.Path('../device/configs/tb710fu_ipados27_defconfig')
-          text = path.read_text()
-          kept = [line for line in text.splitlines()
-                  if not line.startswith(('CONFIG_XNU_OWNER_DATA_MOUNT',
-                                          'CONFIG_XNU_OWNER_DATA_VOLUME_UUID'))]
-          # Idempotent: the defconfig may already be first-light (no DATA_MOUNT),
-          # e.g. after a previous first-light run committed its cleaned state.
-          # Asserting a strip happened breaks every later first-light rebuild.
-          removed = len(text.splitlines()) - len(kept)
-          path.write_text('\n'.join(kept) + '\n')
-          print(f'first-light: dropped {removed} OWNER_DATA_MOUNT/UUID line(s) (0 = already clean)')
-          EOF
-          else
-            echo "shipping variant: keeping CONFIG_XNU_OWNER_DATA_MOUNT"
-          fi
           python3 ./unixnu defconfig tb710fu_ipados27_defconfig -D ../device --os "$OS_PROFILE"
           python3 ./unixnu fetch -D ../device --os "$OS_PROFILE"
 
+      - name: Check Apple Clang warning name support
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          for name in ('unnecessary-virtual-specifier', 'ms-bitfield-padding'):
+              flag = '-Wno-' + name
+              result = subprocess.run(['xcrun','clang++','-Werror',flag,'-x','c++','-fsyntax-only','-'],input=b'')
+              if result.returncode:
+                  for base in (Path('device/scripts'), Path('core/scripts')):
+                      for path in base.rglob('*.py'):
+                          text = path.read_text()
+                          if flag in text:
+                              path.write_text(text.replace(flag, '-Wno-unknown-warning-option'))
+          PY
+
       - name: Stage 1 - build native kernel
         working-directory: core
-        run: python3 ./unixnu build kernel -D ../device --os "$OS_PROFILE" -j 6
+        run: python3 ./unixnu build kernel -D ../device --os "$OS_PROFILE" -j 4
 
       - name: Strict prelink using the pinned installation configuration
         working-directory: core
-        run: python3 ./unixnu prelink -D ../device --os "$OS_PROFILE" -j 6
-
-      - name: Install GPU addon build tools
-        if: inputs.gpu_addon == 'on'
-        run: |
-          brew install cmake ninja bison glslang shaderc spirv-tools pkgconf rustup
-          {
-            echo "$HOME/.cargo/bin"
-            echo "/opt/homebrew/opt/llvm/bin"
-            echo "/opt/homebrew/opt/lld/bin"
-            echo "/opt/homebrew/opt/bison/bin"
-          } >> "$GITHUB_PATH"
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Build iPadOS 27 NativeAdrenoMetal plugin
-        if: inputs.gpu_addon == 'on'
-        working-directory: core
-        run: |
-          python3 - <<'PY'
-          import importlib.util
-          import json
-          import pathlib
-          import sys
-
-          root = pathlib.Path('.').resolve()
-          spec = importlib.util.spec_from_file_location('boot_runtime', root / 'scripts/build-boot-runtime.py')
-          build = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(build)
-
-          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
-          mesa = root / '.cache/mesa-work'
-          fresh = build.checkout(mesa, pins['mesa'])
-          if fresh:
-              for patch in pins['patches']:
-                  build.run('git', '-C', mesa, 'apply', root / patch)
-          build.validate_recorded_patches(root, mesa, pins)
-
-          venv = root / '.cache/mesa-venv'
-          if not (venv / 'bin/python').is_file():
-              build.run(sys.executable, '-m', 'venv', venv)
-          build.run(venv / 'bin/python', '-m', 'pip', 'install', '-r', root / 'scripts/requirements-adreno-compiler.txt')
-
-          translator = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
-          build.checkout(root / '.cache/gpu-reference/metal2vulkan', translator)
-
-          build.script('build-turnip-darwin.py', '--target', 'ios27')
-          build.script('build-adreno-metal-plugin.py', '--target', 'ios27', '--no-replay')
-          PY
-
-      - name: Pack iPadOS GPU addon
-        if: inputs.gpu_addon == 'on'
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          ADRENO_PLUGIN_DIR="$PWD/core/build/adreno-metal-plugin27" \
-            python3 core/scripts/make-gpu-addon.py --publish --no-daemon /tmp/plugin_addon.bin
-          python3 - <<'PY'
-          import pathlib
-          import struct
-
-          def read_entries(path):
-              blob = pathlib.Path(path).read_bytes()
-              assert blob[:8] == b'NGPUADD2', blob[:8]
-              count = struct.unpack_from('<I', blob, 8)[0]
-              off = 24
-              entries = []
-              for _ in range(count):
-                  name_bytes, mode, size, packed = struct.unpack_from('<IIQQ', blob, off)
-                  name = blob[off + 24:off + 24 + name_bytes - 1].decode()
-                  data_off = off + 24 + ((name_bytes + 7) & ~7)
-                  data = blob[data_off:data_off + packed]
-                  entries.append((name, mode, size, data))
-                  off = data_off + ((packed + 7) & ~7)
-              return entries
-
-          plugin = read_entries('/tmp/plugin_addon.bin')
-          firmware = read_entries('device/assets/verified/v55-nativemetal-touch-wifi-bt.gpuaddon')
-          keep = [entry for entry in firmware
-                  if not entry[0].startswith('GPUBundles/NativeAdrenoMetal.bundle/')
-                  and entry[0] != 'GPUBundles/NativeAdrenoMetal.publish']
-          entries = keep + plugin
-          body = b''
-          for name, mode, size, packed in entries:
-              encoded = name.encode() + b'\0'
-              assert len(encoded) <= 160 and '..' not in name.split('/')
-              body += struct.pack('<IIQQ', len(encoded), mode, size, len(packed)) \
-                      + encoded + bytes(-len(encoded) % 8) \
-                      + packed + bytes(-len(packed) % 8)
-          blob = b'NGPUADD2' + struct.pack('<IIQ', len(entries), 0, 24 + len(body)) + body
-          out = pathlib.Path('artifacts/gpuaddon-ios27.bin')
-          out.write_bytes(blob)
-          print(f'{out}: {len(entries)} files, {len(blob)} bytes')
-          for name, _, size, _ in entries:
-              if 'NativeAdrenoMetal' in name:
-                  print(f'  {size:>10} {name}')
-          PY
-          cp core/build/adreno-metal-plugin27/trust.json artifacts/gpu-trust.json
+        run: python3 ./unixnu prelink -D ../device --os "$OS_PROFILE" -j 4
 
       - name: Report kernel size against the payload budget
         if: always()
