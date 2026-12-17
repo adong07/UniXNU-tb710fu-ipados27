@@ -31,6 +31,7 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
 
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   OS_PROFILE: 27
 
 defaults:
@@ -39,7 +40,7 @@ defaults:
 
 jobs:
   kernel:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 180
     env:
       # prepare-xnu-source.py sends this to GitHub hosts only; anonymous API
@@ -56,15 +57,6 @@ jobs:
         with:
           path: device
           persist-credentials: false
-
-      - name: Select the newest installed Xcode 26 on the Intel builder
-        run: |
-          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
-          test -x "$xcode/Contents/Developer/usr/bin/xcodebuild"
-          export DEVELOPER_DIR="$xcode/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Run portable TB710FU input tests
         working-directory: device
@@ -83,145 +75,25 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install prebuilt LLVM 19.1.7 (keg-only) and host tools
+      - name: Install host tools
         run: |
-          set -euo pipefail
-          curl -fSL -o /tmp/llvm19.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz
-          mkdir -p /tmp/llvm19 /usr/local/opt /tmp/tools-bin
-          tar -xf /tmp/llvm19.tar.xz -C /tmp/llvm19 --strip-components=1
-          rm -f /tmp/llvm19.tar.xz
-          # Wrap llvm-objcopy to add Mach-O --globalize-symbol support (LLVM 20+ feature) on LLVM 19.1.7!
-          mv /tmp/llvm19/bin/llvm-objcopy /tmp/llvm19/bin/llvm-objcopy.real
-          cat <<'WRAPPER' > /tmp/llvm19/bin/llvm-objcopy
-          #!/usr/bin/env python3
-          import struct, subprocess, sys
-          from pathlib import Path
-
-          REAL = "/tmp/llvm19/bin/llvm-objcopy.real"
-          argv = sys.argv[1:]
-          globalize = []
-          clean_args = []
-          i = 0
-          while i < len(argv):
-              a = argv[i]
-              if a.startswith("--globalize-symbol="):
-                  globalize.append(a.split("=", 1)[1])
-              elif a == "--globalize-symbol" and i + 1 < len(argv):
-                  globalize.append(argv[i + 1])
-                  i += 1
-              else:
-                  clean_args.append(a)
-              i += 1
-
-          subprocess.run([REAL] + clean_args, check=True)
-          if not globalize:
-              sys.exit(0)
-
-          # Output path is the last positional argument
-          pos = [a for a in clean_args if not a.startswith("-")]
-          out_path = Path(pos[-1])
-          buf = bytearray(out_path.read_bytes())
-          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<IIIIIIII", buf, 0)
-          if magic != 0xFEEDFACF:
-              sys.exit(0)
-
-          off = 32
-          symtab_cmd = None
-          dysymtab_off = None
-          reloc_ranges = []
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack_from("<II", buf, off)
-              if cmd == 0x19:  # LC_SEGMENT_64
-                  nsects = struct.unpack_from("<I", buf, off + 64)[0]
-                  soff = off + 72
-                  for _ in range(nsects):
-                      reloff, nreloc = struct.unpack_from("<II", buf, soff + 56)
-                      if nreloc:
-                          reloc_ranges.append((reloff, nreloc))
-                      soff += 80
-              elif cmd == 0x02:  # LC_SYMTAB
-                  symtab_cmd = struct.unpack_from("<IIII", buf, off + 8)
-              elif cmd == 0x0B:  # LC_DYSYMTAB
-                  dysymtab_off = off + 8
-              off += cmdsize
-
-          if not symtab_cmd:
-              sys.exit(0)
-          symoff, nsyms, stroff, strsize = symtab_cmd
-          strtab = bytes(buf[stroff : stroff + strsize])
-          want = set(globalize) | {"_" + s for s in globalize}
-
-          syms = []
-          matched = 0
-          for idx in range(nsyms):
-              n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
-              end = strtab.find(b"\x00", n_strx)
-              name = strtab[n_strx : (end if end != -1 else len(strtab))].decode("utf-8", "replace")
-              if name in want and (n_type & 0xE0) == 0:
-                  n_type = (n_type | 0x01) & ~0x10  # set N_EXT, clear N_PEXT
-                  matched += 1
-              syms.append((idx, n_strx, n_type, n_sect, n_desc, n_value))
-
-          assert matched >= 1, f"Mach-O globalize-symbol: none of {globalize} found in {out_path}"
-
-          locals_l, extdefs_l, undefs_l = [], [], []
-          for s in syms:
-              _, _, n_type, _, _, n_value = s
-              if (n_type & 0xE0) != 0 or (n_type & 0x01) == 0:
-                  locals_l.append(s)
-              elif (n_type & 0x0E) == 0 and n_value == 0:
-                  undefs_l.append(s)
-              else:
-                  extdefs_l.append(s)
-
-          ordered = locals_l + extdefs_l + undefs_l
-          old_to_new = {s[0]: new_i for new_i, s in enumerate(ordered)}
-          for new_i, (_, n_strx, n_type, n_sect, n_desc, n_value) in enumerate(ordered):
-              struct.pack_into("<IBBHQ", buf, symoff + new_i * 16, n_strx, n_type, n_sect, n_desc, n_value)
-
-          if dysymtab_off is not None:
-              struct.pack_into(
-                  "<IIIIII", buf, dysymtab_off,
-                  0, len(locals_l),
-                  len(locals_l), len(extdefs_l),
-                  len(locals_l) + len(extdefs_l), len(undefs_l),
-              )
-
-          for reloff, nreloc in reloc_ranges:
-              for r in range(nreloc):
-                  r_addr, w1 = struct.unpack_from("<iI", buf, reloff + r * 8)
-                  if (w1 >> 27) & 1:  # r_extern == 1
-                      old_sym = w1 & 0xFFFFFF
-                      new_sym = old_to_new[old_sym]
-                      w1 = (w1 & ~0xFFFFFF) | new_sym
-                      struct.pack_into("<iI", buf, reloff + r * 8, r_addr, w1)
-
-          out_path.write_bytes(bytes(buf))
-          WRAPPER
-          chmod +x /tmp/llvm19/bin/llvm-objcopy
-
-          # Keep LLVM 19 keg-only so XNU uses Apple Xcode clang for arm64e LSE/CAS atomics!
-          ln -sfn /tmp/llvm19 /usr/local/opt/llvm
-          ln -sfn /tmp/llvm19 /usr/local/opt/lld
-          ln -sfn /tmp/llvm19/bin/ld.lld /tmp/tools-bin/ld.lld
-          ln -sfn /tmp/llvm19/bin/lld /tmp/tools-bin/lld
-          ln -sfn /tmp/llvm19/bin/llvm-objcopy /tmp/tools-bin/llvm-objcopy
-          python3 -m pip install --quiet ninja
-          if ! command -v unifdef >/dev/null; then
-            curl -fSL https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz | tar -xz -C /tmp
-            make -C /tmp/unifdef-2.12 -j4
-            cp /tmp/unifdef-2.12/unifdef /tmp/tools-bin/unifdef
-          fi
-          curl -fSL -o /tmp/ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
-          tar -xzf /tmp/ipsw.tar.gz -C /tmp/tools-bin ipsw
-          rm -f /tmp/ipsw.tar.gz
-          chmod +x /tmp/tools-bin/ipsw
-          echo "/tmp/tools-bin" >> "$GITHUB_PATH"
-          export PATH="/tmp/tools-bin:$PATH"
-          which clang
-          clang --version | head -n 1
-          for t in python3 ipsw llvm-objcopy ld.lld unifdef; do command -v "$t" || exit 1; done
-          echo "host tools OK (zero-brew!)"
+          # llvm is keg-only: build-sheng-source-storage.py needs llvm-objcopy at
+          # /opt/homebrew/opt/llvm/bin, and $GITHUB_PATH only affects later steps,
+          # so also export PATH here.
+          # Homebrew on the hosted runner fails transiently (two consecutive runs
+          # stopped in this step on 2026-12-14 with no kernel work done), so retry
+          # the install instead of burning a whole run on a package-manager hiccup.
+          for attempt in 1 2 3; do
+            if brew install mtools zstd llvm blacktop/tap/ipsw >"$RUNNER_TEMP/brew.log" 2>&1; then break; fi
+            echo "brew install failed (attempt $attempt/3), retrying in 20s"
+            cat "$RUNNER_TEMP/brew.log" || true
+            brew update-reset >/dev/null 2>&1 || true
+            sleep 20
+          done
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+          for t in python3 mformat mcopy zstd ipsw llvm-objcopy; do command -v "$t" || exit 1; done
+          echo "host tools OK"
 
       - name: Select config and fetch inputs
         working-directory: core
@@ -235,25 +107,52 @@ jobs:
           python3 ./unixnu defconfig tb710fu_ipados27_defconfig -D ../device --os "$OS_PROFILE"
           python3 ./unixnu fetch -D ../device --os "$OS_PROFILE"
 
-      - name: Check Apple Clang warning name support
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import subprocess
-          for name in ('unnecessary-virtual-specifier', 'ms-bitfield-padding'):
-              flag = '-Wno-' + name
-              result = subprocess.run(['xcrun','clang++','-Werror',flag,'-x','c++','-fsyntax-only','-'],input=b'')
-              if result.returncode:
-                  for base in (Path('device/scripts'), Path('core/scripts')):
-                      for path in base.rglob('*.py'):
-                          text = path.read_text()
-                          if flag in text:
-                              path.write_text(text.replace(flag, '-Wno-unknown-warning-option'))
-          PY
-
       - name: Stage 1 - build native kernel
         working-directory: core
-        run: python3 ./unixnu build kernel -D ../device --os "$OS_PROFILE" -j 4
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos clang --version
+          python3 ./unixnu build kernel -D ../device --os "$OS_PROFILE" -j 6
+
+      - name: Check scheduler atomics with the recorded XNU compiler arguments
+        if: always()
+        working-directory: core
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root = pathlib.Path('out/tb710fu/ipados-27.0.1-24A446/tb710fu_ipados27/tree/build/xnu/ios-obj')
+          records = list(root.rglob('sched_clutch.o.json'))
+          if not records:
+              raise SystemExit('No sched_clutch compile record available')
+          for record in records:
+              rec = json.loads(record.read_text().strip().rstrip(','))
+              args = iter(rec['arguments'])
+              cmd = []
+              for arg in args:
+                  if arg in ('-o', '-MF', '-MT', '-MJ', '-MQ'):
+                      next(args)
+                  elif arg not in ('-c', '-MD', '-MMD', '-MP'):
+                      cmd.append(arg)
+              print('compiler:', cmd[0], 'target flags:',
+                    [a for a in cmd if a.startswith(('-mcpu=', '-march=', '--target=', 'arm64'))])
+              macros = subprocess.check_output(cmd + ['-E', '-dM'], cwd=rec['directory'], text=True)
+              features = ('__arm64__', '__arm64e__', '__ARM_ARCH_8_2__', '__ARM_FEATURE_ATOMICS',
+                          'OS_ATOMIC_HAS_LLSC', 'OS_ATOMIC_USE_LLSC')
+              for line in macros.splitlines():
+                  if line.startswith('#define ') and line.split()[1] in features:
+                      print(line)
+              if '#define OS_ATOMIC_USE_LLSC 0' not in macros.splitlines():
+                  raise SystemExit('XNU scheduler did not select CAS')
+              obj = record.with_suffix('')
+              output = subprocess.check_output(['llvm-objdump', '-d', '--mattr=+lse', str(obj)], text=True)
+              cas = [line for line in output.splitlines() if any(
+                  token in ('cas', 'casa', 'casl', 'casal', 'casp', 'caspa', 'caspl', 'caspal') for token in line.split())]
+              if not cas:
+                  raise SystemExit('No CAS instruction found in sched_clutch.o')
+              print('scheduler CAS instructions:', len(cas), cas[:3])
+          PY
 
       - name: Strict prelink using the pinned installation configuration
         working-directory: core
