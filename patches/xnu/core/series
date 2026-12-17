@@ -68,3 +68,4 @@
 # it, so watchdogd stayed enabled and spindump SIGKILLed the user session ~10 min into
 # boot. Apply the launchd job policy after the Data mount, before init is exec'd.
 0056-tb710fu-boot-watchdog-policy.patch
+0057-tb710fu-bcm2837-arm82.patch
