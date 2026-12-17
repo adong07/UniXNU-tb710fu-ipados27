@@ -243,8 +243,10 @@ jobs:
                       t = p.read_text(encoding='utf-8')
                   except Exception:
                       continue
-                  if '-Wno-unnecessary-virtual-specifier' in t:
-                      p.write_text(t.replace('-Wno-unnecessary-virtual-specifier', '-Wno-unknown-warning-option'), encoding='utf-8')
+                  if '-Wno-unnecessary-virtual-specifier' in t or '-Wno-ms-bitfield-padding' in t:
+                      t2 = t.replace('-Wno-unnecessary-virtual-specifier', '-Wno-unknown-warning-option')
+                      t2 = t2.replace('-Wno-ms-bitfield-padding', '-Wno-unknown-warning-option')
+                      p.write_text(t2, encoding='utf-8')
                       print(f'[PATCHED flag] {p}')
                       flag_hits += 1
           print(f'Summary: RootLayout.h={root_hits}, flag_files={flag_hits}')
