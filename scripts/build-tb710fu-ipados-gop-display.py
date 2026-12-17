@@ -404,6 +404,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 # video, Bluetooth, Ethernet, AES) are intentionally not part of this archive;
 # TB710FU's own archives provide the board hardware.
 input_objects = []
+input_dir = ROOT / 'kits/sheng/Tb710fuInput'
+input_sources = [input_dir / ('Tb710fu' + name + '.c') for name in ('Geni', 'Nvt', 'Hid')]
+for path in input_sources:
+    target = OUT / (path.stem + '.o')
+    compile_c(path, target)
+    input_objects.append(target)
 # TB710FU iPadOS CDC display report (real NativeLegacyDisplay counters).
 compile_cpp(ROOT / 'kits/sheng/Tb710fuGopDisplayReport.c', OUT / 'Tb710fuGopDisplayReport.o')
 compile_cpp(ROOT / 'kits/sheng/Tb710fuLinkDefaults.c', OUT / 'Tb710fuLinkDefaults.o')
@@ -414,8 +420,7 @@ compile_cpp(ROOT / 'kits/sheng/Tb710fuBacklight.cpp', OUT / 'Tb710fuBacklight.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Tb710fuBacklight.cpp',
      OUT / 'Tb710fuBacklight.o', OUT / 'Tb710fuBacklight.late.o'])
-# p144: minimal virtual HID keyboard/consumer device that sends Home to wake
-# and unlock the iPadOS lock screen and keeps the idle timer reset.
+# p145: opt-in, mutually exclusive Home and digitizer experiments.
 compile_cpp(ROOT / 'kits/sheng/Tb710fuVhid.cpp', OUT / 'Tb710fuVhid.o')
 # The pinned core XNU build script force-loads
 # build/native-legacy-display/libNativeLegacyDisplay.late.a whenever
@@ -433,6 +438,9 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'kits/sheng/Tb710fuBacklight.cpp', ROOT / 'kits/sheng/Tb710fuVhid.cpp']
+sources.extend(input_sources)
+sources.extend(input_dir / ('Tb710fu' + name + '.h') for name in
+               ('Geni', 'Nvt', 'Hid', 'InputHardware', 'Mem', 'Touch27'))
 # The pinned GopFramebuffer revision (core component lock at 0c1bac3d) does
 # not carry every header listed above (e.g. NativeLatchSchedule.h); record the
 # files that actually exist so the kernel build's source_sha256 check passes.

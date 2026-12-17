@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU iPadOS 27 minimal virtual HID keyboard/consumer device.
 //
-// Purpose: p143 showed the whole userspace stack alive and the lock screen
-// presented, then iPadOS blanked the display (auto-lock) and nothing could
-// wake it because no HID input driver was linked. This probe publishes one
-// virtual HID device carrying the same Keyboard + Consumer descriptor as the
-// sheng iPadOS 27 reference (NativeHidInput.cpp, 24A446) and periodically
-// reports Consumer Menu (Home). That wakes/unlocks the lock screen and resets
-// the idle timer so the desktop can be inspected over CDC.
+// p145: opt in after the display is presenting. One Consumer Menu cycle
+// or an independent NT36532 stage. No synthesized text or periodic keys.
 //
 // The IOHIDDevice binary layout is the shipped iPadOS 27 (24A446) kernelcache
 // class: 207 slots, instance size 0xd0, slot diversities from
@@ -29,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include "Tb710fuInput/Tb710fuTouch27.h"
 
 #if defined(__arm64e__)
 #include <ptrauth.h>
@@ -129,6 +125,9 @@ IOService *gVhidProvider = nullptr;
 uint64_t *gVhidTable = nullptr;
 uint64_t gVhidVtable[kVhidVtableSlots];
 bool gVhidStarted = false;
+int touchStage = 0;
+unsigned homeCycles = 0;
+unsigned workerClaimed = 0;
 
 const OSMetaClass *vhid_get_meta_class(const void *)
 {
@@ -138,7 +137,10 @@ const OSMetaClass *vhid_get_meta_class(const void *)
 IOReturn vhid_new_report_descriptor(const void *, IOMemoryDescriptor **out)
 {
     if (!out) return kIOReturnBadArgument;
-    *out = IOBufferMemoryDescriptor::withBytes(kVhidDescriptor, sizeof(kVhidDescriptor), kIODirectionNone);
+    *out = touchStage == 3
+        ? IOBufferMemoryDescriptor::withBytes(tb710fu_hid_touch_descriptor,
+              tb710fu_hid_touch_descriptor_bytes, kIODirectionNone)
+        : IOBufferMemoryDescriptor::withBytes(kVhidDescriptor, sizeof(kVhidDescriptor), kIODirectionNone);
     return *out ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
@@ -179,12 +181,11 @@ bool adopt_vtable(IOService *device, uint64_t *table)
 
 typedef IOReturn (*VhidHandleReportFn)(IOService *, IOMemoryDescriptor *, uint32_t, uint32_t);
 
-IOReturn submit_home(bool down)
+IOReturn submit_report(const uint8_t *bytes, size_t length)
 {
     if (!gVhidDevice || !gVhidTable) return kIOReturnNotAttached;
-    const unsigned char bytes[2] = {2, static_cast<unsigned char>(down ? 0x01 : 0x00)};
     IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(
-        bytes, sizeof(bytes), kIODirectionNone);
+        bytes, length, kIODirectionNone);
     if (!report) return kIOReturnNoMemory;
     const unsigned slot = kVhidSlotHandleReport;
     void *function = ptrauth_auth_and_resign(
@@ -287,13 +288,15 @@ IOService *create_vhid_device(const OSMetaClass *meta)
         device->release();
         return nullptr;
     }
-    device->setProperty("Product", "TB710FU Virtual HID");
+    const bool digitizer = touchStage == 3;
+    device->setProperty("Product", digitizer ? "TB710FU NT36532" : "TB710FU Virtual HID");
     device->setProperty("VendorID", 0x17EFu, 32);
     device->setProperty("ProductID", 0x0004u, 32);
     device->setProperty("VersionNumber", 0x0100u, 32);
-    device->setProperty("Transport", "Virtual");
-    device->setProperty("PrimaryUsagePage", 0x01u, 32);
-    device->setProperty("PrimaryUsage", 0x06u, 32);
+    device->setProperty("Transport", digitizer ? "SPI" : "Virtual");
+    device->setProperty("PrimaryUsagePage", digitizer ? 0x0du : 0x01u, 32);
+    device->setProperty("PrimaryUsage", digitizer ? 0x04u : 0x06u, 32);
+    if (digitizer) device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     device->setProperty("Built-In", kOSBooleanTrue);
     device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
     return device;
@@ -316,26 +319,36 @@ bool start_device(IOService *device, IOService *provider)
     return true;
 }
 
-void send_home_cycle(unsigned count)
+void send_home_cycle()
 {
-    const IOReturn down = submit_home(true);
+    const uint8_t pressed[] = {2, 1}, released[] = {2, 0};
+    const IOReturn down = submit_report(pressed, sizeof(pressed));
     IOSleep(80);
-    const IOReturn up = submit_home(false);
-    if (count <= 4u || (count % 20u) == 0u) {
-        printf("TB710FU vhid: home press #%u down=0x%x up=0x%x\n",
-               count, (unsigned)down, (unsigned)up);
+    IOReturn up = submit_report(released, sizeof(released));
+    if (up != kIOReturnSuccess) {
+        IOSleep(100);
+        up = submit_report(released, sizeof(released));
     }
+    if (down == kIOReturnSuccess && up == kIOReturnSuccess)
+        __atomic_store_n(&homeCycles, 1u, __ATOMIC_RELEASE);
+    printf("TB710FU vhid: Home down=0x%x up=0x%x\n", (unsigned)down, (unsigned)up);
 }
 
-void vhid_worker(void *, wait_result_t)
+void run_input()
 {
-    int enabled = 1;
-    if (PE_parse_boot_argn("tb710fu-vhid", &enabled, sizeof(enabled)) && enabled == 0) {
-        printf("TB710FU vhid: disabled by tb710fu-vhid=0\n");
-        thread_terminate(current_thread());
+    for (unsigned i = 0; i < 750u &&
+         __atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED) < 2u; ++i)
+        IOSleep(200);
+    if (__atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED) < 2u) {
+        printf("TB710FU vhid: display timeout\n");
         return;
     }
-    IOSleep(1000);
+    IOSleep(8000);
+    if (touchStage) {
+        bool ok = touch27::prepare(touchStage);
+        printf("TB710FU touch27: stage %d prepare=%u\n", touchStage, (unsigned)ok);
+        if (!ok || touchStage < 3) return;
+    }
     printf("TB710FU vhid: starting (transfers=%u)\n", (unsigned)native_legacy_transfer_calls);
     const OSMetaClass *meta = nullptr;
     for (unsigned i = 0; i < 200u && !meta; ++i) {
@@ -344,7 +357,6 @@ void vhid_worker(void *, wait_result_t)
     }
     if (!meta) {
         printf("TB710FU vhid: IOHIDDevice metaclass unavailable\n");
-        thread_terminate(current_thread());
         return;
     }
     IOService *resource = find_hid_resource();
@@ -355,38 +367,61 @@ void vhid_worker(void *, wait_result_t)
         !((resource && start_device(gVhidDevice, resource)) ||
           (fallback && start_device(gVhidDevice, fallback)))) {
         printf("TB710FU vhid: device bring-up failed\n");
-        thread_terminate(current_thread());
         return;
     }
     printf("TB710FU vhid: provider=%s\n",
            gVhidProvider && gVhidProvider->getName() ? gVhidProvider->getName() : "?");
     gVhidTable = gVhidVtable;
-    gVhidStarted = true;
+    __atomic_store_n(&gVhidStarted, true, __ATOMIC_RELEASE);
     printf("TB710FU vhid: device ready (%p)\n", (const void *)gVhidDevice);
 
-    while (__atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED) < 2u) {
+    for (unsigned i = 0; i < 300u; ++i) {
+        if (has_event_driver(gVhidDevice, 4u)) {
+            if (touchStage == 3) touch27::poll(submit_report);
+            else send_home_cycle();
+            return;
+        }
         IOSleep(200);
     }
-    IOSleep(1000);
-    for (unsigned i = 0; !has_event_driver(gVhidDevice, 4u); ++i) {
-        if ((i % 50u) == 49u) printf("TB710FU vhid: waiting for IOHIDEventDriver\n");
-        IOSleep(200);
-    }
-    unsigned count = 0;
-    for (;;) {
-        send_home_cycle(++count);
-        IOSleep(15000);
-        while (!has_event_driver(gVhidDevice, 4u)) IOSleep(500);
-    }
+    printf("TB710FU vhid: IOHIDEventDriver timeout\n");
+}
+
+void vhid_worker(void *, wait_result_t)
+{
+    run_input();
+    if (touchStage) touch27::close_all();
+    thread_terminate(current_thread());
 }
 
 }  // namespace
 
+extern "C" void tb710fu_input27_report(void)
+{
+    printf("TB710FU input27: stage=%d ready=%u home=%u samples=%u reports=%u errors=%u\n",
+           __atomic_load_n(&touchStage, __ATOMIC_ACQUIRE),
+           (unsigned)__atomic_load_n(&gVhidStarted, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&homeCycles, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&touch27::samples, __ATOMIC_RELAXED),
+           __atomic_load_n(&touch27::reports, __ATOMIC_RELAXED),
+           __atomic_load_n(&touch27::errors, __ATOMIC_RELAXED));
+}
+
 extern "C" int tb710fu_vhid_start(void)
 {
-    if (gVhidStarted) return 0;
+    int home = 0, stage = 0;
+    PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home));
+    PE_parse_boot_argn("tb710fu-touch27", &stage, sizeof(stage));
+    if (home < 0 || home > 1 || stage < 0 || stage > 3 || (home && stage)) {
+        printf("TB710FU vhid: invalid input mode\n");
+        return -1;
+    }
+    if (!home && !stage) return 0;
+    if (__atomic_exchange_n(&workerClaimed, 1u, __ATOMIC_ACQ_REL)) return 0;
+    __atomic_store_n(&touchStage, stage, __ATOMIC_RELEASE);
+    printf("TB710FU input27: waiting for display home=%d touch=%d\n", home, stage);
     thread_t thread = nullptr;
     if (kernel_thread_start(vhid_worker, nullptr, &thread) != KERN_SUCCESS) {
+        __atomic_store_n(&workerClaimed, 0u, __ATOMIC_RELEASE);
         printf("TB710FU vhid: worker spawn failed\n");
         return -1;
     }

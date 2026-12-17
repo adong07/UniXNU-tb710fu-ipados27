@@ -222,9 +222,11 @@ tb710fu_rpmh_tcs2_lock(void)
 
 /* ---- input ---- */
 
+extern void tb710fu_input27_report(void);
 void
 tb710fu_input_report(void)
 {
+	tb710fu_input27_report();
 }
 
 void
