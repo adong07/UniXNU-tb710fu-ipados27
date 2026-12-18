@@ -129,6 +129,24 @@ int touchStage = 0;
 unsigned homeCycles = 0;
 unsigned workerClaimed = 0;
 
+// Mode 2 waits for one explicit Home request after the HID driver opens.
+// Only the input worker can arm this or submit a report. An early command
+// is rejected, never queued for a later screen.
+enum : unsigned { HomeOff, HomePending, HomeArmed, HomeRequested, HomeClosed };
+unsigned manualHome = HomeOff;
+
+bool wait_for_home()
+{
+    __atomic_store_n(&manualHome, HomeArmed, __ATOMIC_RELEASE);
+    printf("TB710FU vhid: manual Home armed for 300s\n");
+    for (unsigned i = 0; i < 1500u; ++i) {
+        if (__atomic_load_n(&manualHome, __ATOMIC_ACQUIRE) != HomeArmed) break;
+        IOSleep(200);
+    }
+    // Close atomically so a request at the timeout cannot get lost.
+    return __atomic_exchange_n(&manualHome, HomeClosed, __ATOMIC_ACQ_REL) == HomeRequested;
+}
+
 const OSMetaClass *vhid_get_meta_class(const void *)
 {
     return gVhidMetaClass;
@@ -377,8 +395,17 @@ void run_input()
 
     for (unsigned i = 0; i < 300u; ++i) {
         if (has_event_driver(gVhidDevice, 4u)) {
-            if (touchStage == 3) touch27::poll(submit_report);
-            else send_home_cycle();
+            if (touchStage == 3) {
+                touch27::poll(submit_report);
+            } else {
+                if (__atomic_load_n(&manualHome, __ATOMIC_ACQUIRE) == HomePending) {
+                    if (!wait_for_home() || !has_event_driver(gVhidDevice, 4u)) {
+                        printf("TB710FU vhid: manual Home closed without report\n");
+                        return;
+                    }
+                }
+                send_home_cycle();
+            }
             return;
         }
         IOSleep(200);
@@ -395,6 +422,13 @@ void vhid_worker(void *, wait_result_t)
 
 }  // namespace
 
+extern "C" int tb710fu_home_once(void)
+{
+    unsigned armed = HomeArmed;
+    return __atomic_compare_exchange_n(&manualHome, &armed, HomeRequested, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
 extern "C" void tb710fu_input27_report(void)
 {
     printf("TB710FU input27: stage=%d ready=%u home=%u samples=%u reports=%u errors=%u\n",
@@ -404,6 +438,8 @@ extern "C" void tb710fu_input27_report(void)
            __atomic_load_n(&touch27::samples, __ATOMIC_RELAXED),
            __atomic_load_n(&touch27::reports, __ATOMIC_RELAXED),
            __atomic_load_n(&touch27::errors, __ATOMIC_RELAXED));
+    printf("TB710FU input27: manual_home=%u\n",
+           __atomic_load_n(&manualHome, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int tb710fu_vhid_start(void)
@@ -411,12 +447,13 @@ extern "C" int tb710fu_vhid_start(void)
     int home = 0, stage = 0;
     PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home));
     PE_parse_boot_argn("tb710fu-touch27", &stage, sizeof(stage));
-    if (home < 0 || home > 1 || stage < 0 || stage > 4 || (home && stage)) {
+    if (home < 0 || home > 2 || stage < 0 || stage > 4 || (home && stage)) {
         printf("TB710FU vhid: invalid input mode\n");
         return -1;
     }
     if (!home && !stage) return 0;
     if (__atomic_exchange_n(&workerClaimed, 1u, __ATOMIC_ACQ_REL)) return 0;
+    __atomic_store_n(&manualHome, home == 2 ? HomePending : HomeOff, __ATOMIC_RELEASE);
     __atomic_store_n(&touchStage, stage, __ATOMIC_RELEASE);
     printf("TB710FU input27: waiting for display home=%d touch=%d\n", home, stage);
     thread_t thread = nullptr;

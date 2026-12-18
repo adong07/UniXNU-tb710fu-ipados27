@@ -117,6 +117,8 @@ extern int tb710fu_backlight_set_level(uint32_t level)
     __attribute__((weak_import));
 extern void tb710fu_input_report(void)
     __attribute__((weak_import));
+extern int tb710fu_home_once(void)
+    __attribute__((weak_import));
 extern void tb710fu_input_type(const char *text)
     __attribute__((weak_import));
 extern void tb710fu_cpufreq_report(void)
@@ -155,7 +157,7 @@ static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
  * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu,
  * 14=bl, 15=input, 16=wifi, 17=type, 18=cpu, 19=tail, 20=power, 21=cores,
- * 22=threads, 23=iris. */
+ * 22=threads, 23=iris, 24=homeonce. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -764,7 +766,7 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads", "iris"
+        "threads", "iris", "homeonce"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -798,6 +800,10 @@ static void cdc_dispatch_line(void)
         if (*verb >= 'A' && *verb <= 'Z') *verb = (char)(*verb + ('a' - 'A'));
     }
     const unsigned cmd = cdc_verb(gRxLine);
+    if (cmd == 24u && has_arg) {
+        cdc_log("TB710FU SHELL: homeonce takes no arguments\n");
+        return;
+    }
     if (cmd == 0u) {
         /* A typo used to look like a dead console: answer it instead of dropping
          * the line, and never let an unknown verb reach the reset path. */
@@ -951,6 +957,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   iris            Inspect Iris Apps SMMU routes\n");
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
+    cdc_log("TB710FU SHELL:   homeonce        One Home request in manual mode only\n");
     cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
     cdc_log("TB710FU SHELL:   cores           CPU idle, timer and scheduler counters\n");
     cdc_log("TB710FU SHELL:   threads <pid>   per-thread user/system time and wait state\n");
@@ -1108,6 +1115,10 @@ static void cdc_exec_pending_cmd(void)
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
         if (!arg) { cdc_log("TB710FU SHELL: threads needs a pid\n"); return; }
         (void)tb710fu_shell_threads(arg);
+        return;
+    } else if (cmd == 24u) {
+        int accepted = tb710fu_home_once && tb710fu_home_once();
+        cdc_log("TB710FU CDC: homeonce accepted=%d\n", accepted);
         return;
     } else if (cmd == 23u) {
         if (tb710fu_iris_inspect_smmu && gCdc.smmu)
