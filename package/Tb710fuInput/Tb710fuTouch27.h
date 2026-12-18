@@ -49,6 +49,7 @@ static uint8_t scratch[256], rx[256];
 static tb710fu_hid_contact previous[TB710FU_NVT_MAX_CONTACTS];
 static unsigned previousCount;
 static unsigned samples, reports, errors;
+static unsigned changes, blankFrames, candidates, restoreState;
 static_assert(TB710FU_HID_TOUCH_MAX_CONTACTS == TB710FU_NVT_MAX_CONTACTS, "contact capacity");
 
 static void close_all() {
@@ -64,7 +65,10 @@ static void close_all() {
         if (v == UINT32_MAX || !vote.set(voteOff, v & ~added)) restored = false;
         added = 0;
     }
-    if (vote.mapping) printf("TB710FU touch27: bus restored=%u\n", (unsigned)restored);
+    if (vote.mapping) {
+        __atomic_store_n(&restoreState, restored ? 1u : 2u, __ATOMIC_RELEASE);
+        printf("TB710FU touch27: bus restored=%u\n", (unsigned)restored);
+    }
     vote.close();
     se.close();
     wrap.close();
@@ -122,6 +126,39 @@ static int transfer(void *, const uint8_t *tx, uint8_t *data, size_t length) {
     return tb710fu_geni_transfer(&spi, tx, data, length, 0) == TB710FU_GENI_OK ? 0 : -1;
 }
 
+// The trim ID confirms the controller, but does not prove a running
+// application or the location of the point reports. Read only the two
+// event windows supported by the board's NT36532 driver.
+static bool select_events() {
+    const uint32_t first = chip.event_buf;
+    if (!chip.identified || (first != TB710FU_NVT_EVENT_BUF &&
+                             first != TB710FU_NVT_EVENT_BUF_E)) return false;
+    const uint32_t second = first == TB710FU_NVT_EVENT_BUF
+                          ? TB710FU_NVT_EVENT_BUF_E : TB710FU_NVT_EVENT_BUF;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t addr = i ? second : first;
+        uint8_t state = 0;
+        tb710fu_nvt_fw_info fw = {};
+        int rc = tb710fu_nvt_read(&chip, addr + TB710FU_NVT_EVENT_RESET_COMP, &state, 1);
+        if (rc == TB710FU_NVT_OK) rc = tb710fu_nvt_read_fw_info(&chip, addr, &fw);
+        printf("TB710FU touch27: event=%x state=%x info=%d ver=%x/%x grid=%u/%u range=%u/%u proto=%x\n",
+               addr, (unsigned)state, rc, (unsigned)fw.fw_ver, (unsigned)fw.fw_ver_bar,
+               (unsigned)fw.x_num, (unsigned)fw.y_num, (unsigned)fw.abs_x_max,
+               (unsigned)fw.abs_y_max, (unsigned)fw.proto);
+        if (rc != TB710FU_NVT_OK && rc != TB710FU_NVT_ERR_FW) {
+            __atomic_fetch_add(&errors, 1u, __ATOMIC_RELAXED);
+            return false;
+        }
+        if (rc == TB710FU_NVT_OK && fw.valid && fw.x_num && fw.y_num &&
+            state >= TB710FU_NVT_RESET_STATE_INIT && state <= TB710FU_NVT_RESET_STATE_MAX) {
+            chip.event_buf = addr;
+            return true;
+        }
+    }
+    printf("TB710FU touch27: no verified live event window; polling disabled\n");
+    return false;
+}
+
 // Stage 1 inspects clocks and pin mux only. No votes, pin changes or
 // access to the serial engine unless the clocks are already running.
 static bool prepare(int stage) {
@@ -177,7 +214,7 @@ static bool prepare(int stage) {
         return false;
     const int rc = tb710fu_nvt_identify(&chip, 0);
     printf("TB710FU touch27: NT36532 identify=%d\n", rc);
-    return rc == TB710FU_NVT_OK;
+    return rc == TB710FU_NVT_OK && (stage != 3 || select_events());
 }
 
 using Submit = IOReturn (*)(const uint8_t *, size_t);
@@ -215,12 +252,27 @@ static bool update(const tb710fu_nvt_point *p, unsigned n, Submit submit) {
 
 static void poll(Submit submit) {
     uint8_t packet[TB710FU_NVT_POINT_REPORT_BYTES];
+    uint8_t last[6 * TB710FU_NVT_MAX_CONTACTS] = {};
     tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
     for (unsigned i = 0; i < 7500; ++i) {
         if (tb710fu_nvt_read(&chip, chip.event_buf, packet, sizeof(packet)) != TB710FU_NVT_OK) {
             __atomic_fetch_add(&errors, 1u, __ATOMIC_RELAXED);
             break;
         }
+        // Aggregate only. Never log positions or the raw report.
+        bool different = false, zero = true, ones = true, candidate = false;
+        for (unsigned j = 0; j < sizeof(last); ++j) {
+            const uint8_t v = packet[j];
+            if (j % 6 == 0 && (v >> 3) && (v >> 3) <= TB710FU_NVT_MAX_CONTACTS &&
+                ((v & 7u) == 1 || (v & 7u) == 2)) candidate = true;
+            different |= v != last[j];
+            zero &= v == 0;
+            ones &= v == 0xff;
+            last[j] = v;
+        }
+        if (different && i) __atomic_fetch_add(&changes, 1u, __ATOMIC_RELAXED);
+        if (zero || ones) __atomic_fetch_add(&blankFrames, 1u, __ATOMIC_RELAXED);
+        if (candidate) __atomic_fetch_add(&candidates, 1u, __ATOMIC_RELAXED);
         int n = tb710fu_nvt_decode_points(packet, sizeof(packet), TB710FU_PANEL_WIDTH,
                                         TB710FU_PANEL_HEIGHT, points, TB710FU_NVT_MAX_CONTACTS);
         if (n < 0 || !update(points, (unsigned)n, submit)) {
