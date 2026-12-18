@@ -185,6 +185,55 @@ static struct {
  * that names its own image costs one line and ends that. */
 #define TB710FU_CDC_IMAGE "cdc-return-2"
 
+// Temporary 24A446 snapshot display, visible even when the host never sees
+// CDC. Use only the inherited GOP described in docs/MEMORY_MAP_8GB.md.
+// The first mark precedes the worker launch. All later marks belong to the
+// worker and stop before the display thread can be queued.
+enum {
+    BarStride = 12800, BarRow = 1920, BarRows = 32, BarWidth = 96,
+    BarPitch = 144, BarX = 128, BarCount = 8,
+    BarBytes = BarRows * BarStride
+};
+_Static_assert(BarRow + BarRows <= 2000 && BarX + BarCount * BarPitch + BarWidth <= 3200,
+               "all eight bars and the failure mark must fit in GOP");
+_Static_assert((BarRow * BarStride) % 16384 == 0 && BarBytes % 16384 == 0, "page alignment");
+static volatile uint32_t *gBootBars;
+
+static void cdc_bar(unsigned step)
+{
+    volatile uint32_t *pixels = gBootBars;
+    if (!pixels || !step || step > BarCount + 1u) return;
+    // Four cyan and four white tiles. Red to the right means
+    // cdc_prepare returned failure, rather than hanging inside the last step.
+    const unsigned x = BarX + (step - 1u) * BarPitch;
+    const uint32_t color = step > BarCount ? 0xffff3030u :
+                           step <= 4u ? 0xff00ffffu : 0xffffffffu;
+    for (unsigned row = 0; row < BarRows; ++row)
+        for (unsigned col = 0; col < BarWidth; ++col)
+            pixels[row * (BarStride / 4u) + x + col] = color;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void cdc_open_bars(void)
+{
+    int touch = 0, home = -1, gop = 0;
+    if (!PE_parse_boot_argn("tb710fu-touch27", &touch, sizeof(touch)) || touch != 1 ||
+        !PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home)) || home != 0 ||
+        !PE_parse_boot_argn("tb710fu-gop", &gop, sizeof(gop)) || gop != 1) return;
+    PE_Video video = {0};
+    if (PE_current_console(&video) || video.v_baseAddr != 0xd5100000ULL ||
+        video.v_width != 3200 || video.v_height != 2000 || video.v_rowBytes != BarStride ||
+        video.v_depth != 32 || video.v_rotate) return;
+    vm_offset_t mapped = ml_io_map(video.v_baseAddr + BarRow * BarStride, BarBytes);
+    if (!mapped || (mapped & 3u)) return;
+    gBootBars = (volatile uint32_t *)mapped;
+    // Clear only the strip we own, so a retained frame cannot add stages.
+    for (unsigned row = 0; row < BarRows; ++row)
+        for (unsigned x = BarX; x < BarX + BarCount * BarPitch + BarWidth; ++x)
+            gBootBars[row * (BarStride / 4u) + x] = 0xff000000u;
+    cdc_bar(1);
+}
+
 static void cdc_checkpoint(const char *label)
 {
     (void)label;
@@ -1479,10 +1528,12 @@ static int cdc_prepare(struct tb710fu_cdc_xnu *x)
     // Follow the device Linux order for the PHY, then initialize DWC3 clocks.
     if (!cdc_power_rails(x)) return 0;
     if (!cdc_pm8550b_repeater_start()) return 0;
+    cdc_bar(4);
     if (!cdc_gcc_bring_up(x)) return 0;
     if (!cdc_phy_initialize(x)) return 0;
     cdc_sample_controls(x);
     if (!cdc_active_controls(x)) return 0;
+    cdc_bar(5);
     cdc_mark("map-controller");
     cdc_checkpoint("coremap");
     x->dwc = ml_io_map(TB710FU_USB_DWC3_BASE, 0xe000);
@@ -1510,6 +1561,7 @@ static int cdc_prepare(struct tb710fu_cdc_xnu *x)
     }
     struct tb710fu_cdc_identity_route route, refreshed;
     if (!cdc_route(x, &route)) return 0;
+    cdc_bar(6);
     if (route.address_bits < address_bits) address_bits = route.address_bits;
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -1637,6 +1689,7 @@ static int cdc_prepare(struct tb710fu_cdc_xnu *x)
     cdc_log("TB710FU CDC: dwc pre pectl=%08x dctl=%08x gctl=%08x pcfg=%08x "
            "gsts=%08x dsts=%08x\n", pectl, dctl0, gctl0, pcfg0, gsts0, dsts0);
     cdc_step("dwc3-start", "cdcdwc");
+    cdc_bar(7);
     // Do NOT mask IRQs on 6-core SMP: holding DAIF.I=1 across enumeration
     // blocks cross-CPU IPIs and tripped at cdcunmk in pl12-smp.
     const int started = tb710fu_dwc3_start(&x->controller, &ops, (uint8_t *)x->dma,
@@ -1836,6 +1889,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
 {
     (void)argument;
     (void)wait_result;
+    cdc_bar(2);
     uint64_t timer_ctl;
     __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(timer_ctl));
     cdc_log("TB710FU CDC: worker gic=%u timer=%llu cntv_ctl=%llx irq=%u\n",
@@ -1856,8 +1910,11 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         thread_block(THREAD_CONTINUE_NULL);
     }
     cdc_log("TB710FU CDC: image %s\n", TB710FU_CDC_IMAGE);
+    cdc_bar(3);
     const int ready = cdc_prepare(&gCdc);
     __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
+    cdc_bar(ready ? 8u : 9u);
+    if (gBootBars) cdc_log("TB710FU CDC: snapshot bars active ready=%d\n", ready);
     printf("TB710FU CDC: prepare ready=%d stage=%s failure=%s\n", ready,
            gStage ? gStage : "-", gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
@@ -2123,6 +2180,7 @@ void tb710fu_cdc_start(void)
         return;
     }
     if (__atomic_exchange_n(&gAttempted, 1u, __ATOMIC_ACQ_REL)) return;
+    cdc_open_bars();
     /* pl95: arm the post-root settle deadline from the actual CDC start,
      * before the worker exists, so even an instant host drain (or the
      * platform-failed path) cannot start GopDisplay before root mount and
