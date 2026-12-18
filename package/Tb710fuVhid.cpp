@@ -347,7 +347,7 @@ void run_input()
     if (touchStage) {
         bool ok = touch27::prepare(touchStage);
         printf("TB710FU touch27: stage %d prepare=%u\n", touchStage, (unsigned)ok);
-        if (!ok || touchStage < 3) return;
+        if (!ok || touchStage != 3) return;
     }
     printf("TB710FU vhid: starting (transfers=%u)\n", (unsigned)native_legacy_transfer_calls);
     const OSMetaClass *meta = nullptr;
@@ -411,7 +411,7 @@ extern "C" int tb710fu_vhid_start(void)
     int home = 0, stage = 0;
     PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home));
     PE_parse_boot_argn("tb710fu-touch27", &stage, sizeof(stage));
-    if (home < 0 || home > 1 || stage < 0 || stage > 3 || (home && stage)) {
+    if (home < 0 || home > 1 || stage < 0 || stage > 4 || (home && stage)) {
         printf("TB710FU vhid: invalid input mode\n");
         return -1;
     }

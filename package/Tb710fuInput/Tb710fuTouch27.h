@@ -24,13 +24,24 @@ struct Region {
         return base != nullptr;
     }
     uint32_t read(unsigned off) const { return tb710fu_mmio_read32(base, off); }
+    bool set(unsigned off, uint32_t value) {
+        tb710fu_mmio_write32(base, off, value);
+        tb710fu_mmio_fence();
+        return read(off) == value;
+    }
     void close() {
         if (mapping) mapping->release();
         mapping = nullptr;
         base = nullptr;
     }
 };
-static Region wrapClock, seClock, pins, wrap, se;
+static Region wrapClock, seClock, pins, wrap, se, vote;
+static constexpr unsigned voteOff = TB710FU_GCC_QUP1_VOTE_OFF;
+static constexpr uint32_t wanted = TB710FU_GCC_WRAP1_COMMON | TB710FU_GCC_SE4_VOTE_MASK;
+static constexpr uint32_t pinCfg = (TB710FU_FUNC_QUP1_SE4 << TB710FU_TLMM_MUX_SHIFT) | (2u << 6);
+static constexpr unsigned stride = TB710FU_TLMM_GPIO_STRIDE;
+static uint32_t added;
+static unsigned switched;
 static tb710fu_geni_spi spi;
 static tb710fu_nvt_bus bus;
 static tb710fu_nvt_chip chip;
@@ -41,6 +52,20 @@ static unsigned samples, reports, errors;
 static_assert(TB710FU_HID_TOUCH_MAX_CONTACTS == TB710FU_NVT_MAX_CONTACTS, "contact capacity");
 
 static void close_all() {
+    // Only undo changes owned by this single-shot worker. Leave unrelated
+    // QUP1 clients' votes and externally changed pins alone.
+    bool restored = true;
+    while (switched) {
+        unsigned off = --switched * stride;
+        if (pins.read(off) != pinCfg || !pins.set(off, 1u)) restored = false;
+    }
+    if (added) {
+        uint32_t v = vote.read(voteOff);
+        if (v == UINT32_MAX || !vote.set(voteOff, v & ~added)) restored = false;
+        added = 0;
+    }
+    if (vote.mapping) printf("TB710FU touch27: bus restored=%u\n", (unsigned)restored);
+    vote.close();
     se.close();
     wrap.close();
     pins.close();
@@ -48,23 +73,52 @@ static void close_all() {
     wrapClock.close();
 }
 
-static bool ready() {
+static bool clocks() {
     const unsigned offsets[] = {0x154u, 0x144u, 0x13cu, 0x140u};
     for (unsigned off : offsets) {
         uint32_t v = wrapClock.read(off);
-        if (v == UINT32_MAX || (v & TB710FU_GCC_BRANCH_OFF)) return false;
+        // Same AHB hardware gating exception as the board's touch_vote_clocks.
+        bool gated = (off == 0x13cu || off == 0x140u) && (v & 2u);
+        if (v == UINT32_MAX || ((v & TB710FU_GCC_BRANCH_OFF) && !gated)) return false;
     }
-    if (seClock.read(TB710FU_GCC_SE4_CBCR & 0xfffu) & TB710FU_GCC_BRANCH_OFF) return false;
+    return !(seClock.read(TB710FU_GCC_SE4_CBCR & 0xfffu) & TB710FU_GCC_BRANCH_OFF);
+}
+
+static bool ready() {
+    if (!clocks()) return false;
     for (unsigned i = 0; i < 4; ++i) {
         uint32_t cfg = pins.read(i * TB710FU_TLMM_GPIO_STRIDE);
-        if (((cfg >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK) != TB710FU_FUNC_QUP1_SE4)
-            return false;
+        if (cfg != pinCfg) return false;
     }
     return true;
 }
 
+static bool held() {
+    uint32_t v = vote.read(voteOff);
+    return v != UINT32_MAX && (v & wanted) == wanted && clocks();
+}
+
+// Accept only the measured cold state. Do not take over a live serial engine.
+static bool start_clocks() {
+    if (seClock.read(TB710FU_GCC_SE4_CBCR & 0xfffu) != 0x80004000u) return false;
+    for (unsigned i = 0; i < 4; ++i)
+        if (pins.read(i * stride) != 1u) return false;
+    if (!vote.open(TB710FU_GCC_QUP1_VOTE_BASE, 0x1000u)) return false;
+    uint32_t before = vote.read(voteOff);
+    if (before == UINT32_MAX || (before & TB710FU_GCC_SE4_VOTE_MASK) ||
+        vote.read(voteOff) != before) return false;
+    added = wanted & ~before;
+    if (!vote.set(voteOff, before | wanted)) return false;
+    for (unsigned i = 0; i < 25 && !held(); ++i) IOSleep(1);
+    printf("TB710FU touch27: vote=%x->%x wrap=%x/%x/%x/%x se4=%x held=%u\n",
+           before, vote.read(voteOff), wrapClock.read(0x154), wrapClock.read(0x144),
+           wrapClock.read(0x13c), wrapClock.read(0x140),
+           seClock.read(TB710FU_GCC_SE4_CBCR & 0xfffu), (unsigned)held());
+    return held();
+}
+
 static int transfer(void *, const uint8_t *tx, uint8_t *data, size_t length) {
-    if (!ready()) return -1;
+    if (!held() || !ready()) return -1;
     return tb710fu_geni_transfer(&spi, tx, data, length, 0) == TB710FU_GENI_OK ? 0 : -1;
 }
 
@@ -80,9 +134,10 @@ static bool prepare(int stage) {
            stage, seClock.read(TB710FU_GCC_SE4_CBCR & 0xfffu), pins.read(0),
            pins.read(TB710FU_TLMM_GPIO_STRIDE), pins.read(2 * TB710FU_TLMM_GPIO_STRIDE),
            pins.read(3 * TB710FU_TLMM_GPIO_STRIDE), (unsigned)usable);
-    if (stage == 1 || !usable) return stage == 1;
+    if (stage == 1) return true;
+    if (stage < 2 || stage > 4 || !start_clocks()) return false;
     if (!wrap.open(TB710FU_QUP_WRAP1_BASE, TB710FU_QUP_WRAP1_BYTES) ||
-        !se.open(TB710FU_SE4_BASE, TB710FU_SE4_BYTES) || !ready()) return false;
+        !se.open(TB710FU_SE4_BASE, TB710FU_SE4_BYTES) || !held()) return false;
     spi.io.read = [](void *, uint32_t off){ return se.read(off); };
     spi.io.read_wrapper = [](void *, uint32_t off){ return wrap.read(off); };
     spi.io.write = [](void *, uint32_t off, uint32_t value){
@@ -93,9 +148,26 @@ static bool prepare(int stage) {
     spi.poll_only = 1;
     spi.poll_limit = 10000;
     spi.state = TB710FU_GENI_RESET;
-    if (tb710fu_geni_read_info(&spi, 1) != TB710FU_GENI_OK || spi.info.fifo_disabled ||
-        (spi.info.geni_status & TB710FU_GENI_STATUS_M_ACTIVE) ||
-        tb710fu_geni_init(&spi) != TB710FU_GENI_OK ||
+    // Never probe IF_DISABLE (0x64). See Tb710fuGeni.h for this SoC.
+    int info = tb710fu_geni_read_info(&spi, 0);
+    printf("TB710FU touch27: GENI rc=%d fw=%x proto=%u qup=%x fifo=%u/%u status=%x\n",
+           info, spi.info.fw_revision, spi.info.protocol, spi.info.qup_hw_version,
+           spi.info.tx_fifo_depth, spi.info.fifo_width_bits, spi.info.geni_status);
+    if (info != TB710FU_GENI_OK || spi.info.protocol != TB710FU_GENI_PROTO_SPI ||
+        !spi.info.qup_hw_version || spi.info.qup_hw_version == UINT32_MAX ||
+        spi.info.tx_fifo_depth < 4u || spi.info.fifo_width_bits != 32u ||
+        spi.info.geni_status != 0u || !held()) return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (pins.read(i * stride) != 1u) return false;
+        ++switched;
+        if (!pins.set(i * stride, pinCfg)) return false;
+    }
+    if (!held() || !ready()) return false;
+    printf("TB710FU touch27: bus ready=1 mux=%x/%x/%x/%x\n",
+           pins.read(0), pins.read(stride), pins.read(2*stride), pins.read(3*stride));
+    // Stage 4 verifies the bus only. No controller writes or SPI commands.
+    if (stage == 4) return true;
+    if (tb710fu_geni_init(&spi) != TB710FU_GENI_OK ||
         tb710fu_geni_setup(&spi, 0, TB710FU_TS_CS) != TB710FU_GENI_OK ||
         tb710fu_geni_set_clock(&spi, TB710FU_TOUCH_SPI_HZ, 19200000u, 0u) != TB710FU_GENI_OK)
         return false;
