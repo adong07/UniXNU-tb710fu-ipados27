@@ -404,11 +404,6 @@ extern "C" void tb710fu_input27_report(void)
            __atomic_load_n(&touch27::samples, __ATOMIC_RELAXED),
            __atomic_load_n(&touch27::reports, __ATOMIC_RELAXED),
            __atomic_load_n(&touch27::errors, __ATOMIC_RELAXED));
-    printf("TB710FU input27: changes=%u blank=%u candidates=%u restore=%u\n",
-           __atomic_load_n(&touch27::changes, __ATOMIC_RELAXED),
-           __atomic_load_n(&touch27::blankFrames, __ATOMIC_RELAXED),
-           __atomic_load_n(&touch27::candidates, __ATOMIC_RELAXED),
-           __atomic_load_n(&touch27::restoreState, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int tb710fu_vhid_start(void)

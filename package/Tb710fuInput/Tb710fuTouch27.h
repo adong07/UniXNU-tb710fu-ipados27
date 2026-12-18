@@ -49,7 +49,6 @@ static uint8_t scratch[256], rx[256];
 static tb710fu_hid_contact previous[TB710FU_NVT_MAX_CONTACTS];
 static unsigned previousCount;
 static unsigned samples, reports, errors;
-static unsigned changes, blankFrames, candidates, restoreState;
 static_assert(TB710FU_HID_TOUCH_MAX_CONTACTS == TB710FU_NVT_MAX_CONTACTS, "contact capacity");
 
 static void close_all() {
@@ -65,10 +64,7 @@ static void close_all() {
         if (v == UINT32_MAX || !vote.set(voteOff, v & ~added)) restored = false;
         added = 0;
     }
-    if (vote.mapping) {
-        __atomic_store_n(&restoreState, restored ? 1u : 2u, __ATOMIC_RELEASE);
-        printf("TB710FU touch27: bus restored=%u\n", (unsigned)restored);
-    }
+    if (vote.mapping) printf("TB710FU touch27: bus restored=%u\n", (unsigned)restored);
     vote.close();
     se.close();
     wrap.close();
@@ -252,27 +248,12 @@ static bool update(const tb710fu_nvt_point *p, unsigned n, Submit submit) {
 
 static void poll(Submit submit) {
     uint8_t packet[TB710FU_NVT_POINT_REPORT_BYTES];
-    uint8_t last[6 * TB710FU_NVT_MAX_CONTACTS] = {};
     tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
     for (unsigned i = 0; i < 7500; ++i) {
         if (tb710fu_nvt_read(&chip, chip.event_buf, packet, sizeof(packet)) != TB710FU_NVT_OK) {
             __atomic_fetch_add(&errors, 1u, __ATOMIC_RELAXED);
             break;
         }
-        // Aggregate only. Never log positions or the raw report.
-        bool different = false, zero = true, ones = true, candidate = false;
-        for (unsigned j = 0; j < sizeof(last); ++j) {
-            const uint8_t v = packet[j];
-            if (j % 6 == 0 && (v >> 3) && (v >> 3) <= TB710FU_NVT_MAX_CONTACTS &&
-                ((v & 7u) == 1 || (v & 7u) == 2)) candidate = true;
-            different |= v != last[j];
-            zero &= v == 0;
-            ones &= v == 0xff;
-            last[j] = v;
-        }
-        if (different && i) __atomic_fetch_add(&changes, 1u, __ATOMIC_RELAXED);
-        if (zero || ones) __atomic_fetch_add(&blankFrames, 1u, __ATOMIC_RELAXED);
-        if (candidate) __atomic_fetch_add(&candidates, 1u, __ATOMIC_RELAXED);
         int n = tb710fu_nvt_decode_points(packet, sizeof(packet), TB710FU_PANEL_WIDTH,
                                         TB710FU_PANEL_HEIGHT, points, TB710FU_NVT_MAX_CONTACTS);
         if (n < 0 || !update(points, (unsigned)n, submit)) {
