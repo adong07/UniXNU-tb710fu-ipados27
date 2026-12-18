@@ -35,6 +35,7 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern volatile uint32_t native_legacy_transfer_calls;
+void tb710fu_prev_boot_report(void);
 }
 
 namespace {
@@ -440,6 +441,8 @@ extern "C" void tb710fu_input27_report(void)
            __atomic_load_n(&touch27::errors, __ATOMIC_RELAXED));
     printf("TB710FU input27: manual_home=%u\n",
            __atomic_load_n(&manualHome, __ATOMIC_ACQUIRE));
+    if (__atomic_load_n(&touchStage, __ATOMIC_ACQUIRE) == 1)
+        tb710fu_prev_boot_report();
 }
 
 extern "C" int tb710fu_vhid_start(void)

@@ -2981,6 +2981,58 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
 // End of the previous run's log.
 uint8_t *volatile boot_log_prev;         // the copy, for kern.unixnu_prev_log (BootDiagExport.c); NULL when nothing was kept
 volatile uint32_t boot_log_prev_bytes;
+
+// Read only the immutable copy published by writer(). A boot that failed before
+// the first saved slot can leave an older run here. Report positive markers,
+// never the message bytes, and do not infer which boot produced the copy.
+static unsigned prev_has(const uint8_t *msg, uint32_t start, uint32_t count, const char *text) {
+  const uint32_t cap = LogMsgBlocks * LogBlock;
+  const size_t len = strlen(text);
+  if (!len || len > count) return 0;
+  for (uint32_t i = 0; i <= count - len; ++i) {
+    const uint32_t pos = (start + i) % cap;
+    if (msg[pos] != (uint8_t)text[0]) continue;
+    const size_t first = len < cap - pos ? len : cap - pos;
+    if (!memcmp(msg + pos, text, first) && (first == len || !memcmp(msg, text + first, len - first))) return 1;
+  }
+  return 0;
+}
+
+void tb710fu_prev_boot_report(void);
+void tb710fu_prev_boot_report(void) {
+  const uint8_t *copy = __atomic_load_n(&boot_log_prev, __ATOMIC_ACQUIRE);
+  if (!copy) {printf("TB710FU saved boot: unavailable\n"); return;}
+  const uint32_t bytes = boot_log_prev_bytes;
+  const uint32_t cap = LogMsgBlocks * LogBlock;
+  if (bytes < PrevPrefix + LogSlotFirst * LogBlock) goto invalid;
+  struct prev_log_prefix p;
+  struct boot_log_header h;
+  memcpy(&p, copy, sizeof p);
+  memcpy(&h, copy + PrevPrefix, sizeof h);
+  if (memcmp(p.magic, "SHPREV01", 8) || p.version != 1 || !p.extents || p.extents > PrevExtents ||
+      p.extent[0][0] || p.extent[0][1] != LogSlotFirst || memcmp(h.magic, "SHLOG001", 8) ||
+      h.version != 5 || h.header_bytes != sizeof h || h.window_blocks != p.window_blocks ||
+      h.msg_first != LogMsgFirst || h.msg_blocks != LogMsgBlocks || h.msg_bytes > cap ||
+      h.msg_mode > 1 || !h.slots_written) goto invalid;
+  const uint64_t head = ((uint64_t)h.msg_head_hi << 32) | h.msg_head_lo;
+  if (h.msg_mode && h.msg_bytes != (head < cap ? head : cap)) goto invalid;
+  const uint32_t start = h.msg_mode ? (uint32_t)((head - h.msg_bytes) % cap) : 0;
+  const uint8_t *msg = copy + PrevPrefix + LogMsgFirst * LogBlock;
+#define SAVED(text) prev_has(msg, start, h.msg_bytes, text)
+  printf("TB710FU saved boot: state=%u uptime=%u slots=%u write_errors=%u bytes=%u panic_flush=%u\n",
+         h.state, h.uptime_s, h.slots_written, h.write_errors, h.msg_bytes, (unsigned)(h.state == 5));
+  printf("TB710FU saved boot: manual=%u snapshot=%u data_mount=%u cdc_start=%u display=%u early_boot=%u snapshot_done=%u\n",
+         SAVED("TB710FU input27: waiting for display home=2 touch=0"),
+         SAVED("TB710FU input27: waiting for display home=0 touch=1"),
+         SAVED("mount-complete volume Data,"), SAVED("TB710FU CDC: map-clock"),
+         SAVED("TB710FU CDC: display thread running"), SAVED("Early boot complete."),
+         SAVED("TB710FU touch27: stage 1 prepare=1"));
+#undef SAVED
+  return;
+invalid:
+  printf("TB710FU saved boot: invalid or unsupported copy\n");
+}
+
 static uint64_t prev_first_lba;
 static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_part_read(0, prev_first_lba + rel, n, dst);}
 static void *prev_alloc(size_t n) {return IOMallocAligned(n, LogBlock);}
