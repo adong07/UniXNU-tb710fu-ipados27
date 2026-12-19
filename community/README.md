@@ -54,6 +54,10 @@ python -X utf8 community/skills/tb710fu-evidence/scripts/decode.py 50463561895 -
 
 [标记表](skills/tb710fu-evidence/references/markers.md) · [安全检查](skills/tb710fu-port/references/preflight.md) · [触控证据](skills/tb710fu-touch/SKILL.md) · [代码与来源](../ATTRIBUTION.md)
 
-### 群里可以直接转发
+### 温馨提示
 
-> 小新 Pad Pro GT TB710FU 六核版正在做 iPadOS 27 联合验证。已有人实测进桌面，手指触控和稳定开机还没打通。欢迎先在电脑上复核启动录像标记、ARM64 定时路径或 NT36532 样本。实机参与必须先安装项目技能。不要刷别人打好的包，不要公开原始日志。请从这个页面进入，别照旧版 A 槽教程操作。
+这几天我在小新 Pad Pro GT 六核版（TB710FU）上试了好几版，确实进过 iPadOS 27 桌面，当时是黑底，只有一个「设置」图标。现在开机还不稳定，屏幕也点不动，大家先别急着刷。
+
+我把试过的办法和踩过的坑都记在上面了。要是你也遇到过开机后又回到 fastboot 的情况，欢迎在群里说说用的是哪一版、当时屏幕上看到了什么。原始日志里可能有设备信息，就别直接发群里了。
+
+后面一起上机测试的朋友，记得先把上面三个技能都装好，检查通过后启用。咱们这次用的是 B 槽，别照着旧的 A 槽教程操作，也别直接刷别人打好的包。
