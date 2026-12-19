@@ -271,7 +271,7 @@ static void cdc_open_bars(void)
 // A missing console must not change which hook queues the thread.
 static unsigned gBsdDeferred;
 
-// Only the bootstrap thread writes this strip, before the BSD worker claim.
+// The bootstrap thread writes these milestones before the RTC observer.
 // 1/2 bracket sched_startup, 3 follows mapping_adjust, 4/5 bracket
 // PE_init_iokit, 6 follows screen acquisition, 7 follows machine_lockdown,
 // 8 precedes bsd_init, 9 precedes the CDC call inside bsd_init.
@@ -322,6 +322,82 @@ void tb710fu_cdc_start_early(void)
         return;
     }
     tb710fu_cdc_start();
+}
+
+// The bootstrap thread owns tiles 1..8 through bsd_bufferinit. During
+// the RTC wait a single bounded observer may repaint those tiles. The
+// bootstrap thread keeps tile 9 and all of the USB and storage markers.
+// No drawing, locks, printing or allocation in notification callbacks.
+void tb710fu_rtc_begin(void);
+void tb710fu_rtc_end(void);
+int tb710fu_rtc_waiter(void);
+void tb710fu_rtc_event(unsigned step);
+
+static uintptr_t gRtcOwner;
+static unsigned gRtcEvents;
+
+void tb710fu_rtc_event(unsigned step)
+{
+    if (step < 4 || step > 9 ||
+        !__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gAttempted, __ATOMIC_RELAXED)) return;
+    __atomic_fetch_or(&gRtcEvents, 1u << step, __ATOMIC_RELAXED);
+}
+
+int tb710fu_rtc_waiter(void)
+{
+    uintptr_t owner = __atomic_load_n(&gRtcOwner, __ATOMIC_ACQUIRE);
+    return owner && owner == (uintptr_t)current_thread();
+}
+
+static void cdc_rtc_observer(void *arg, wait_result_t result)
+{
+    (void)arg;
+    (void)result;
+    unsigned shown = 0;
+    // White 1: ran, 2/3: deadline waits returned at >=250/1500 ms.
+    // 4/5: IORTC publisher entered/returned. 6/7: before/after lock.
+    // 8: sleep requested. Tile 8 turns magenta if sleep returns.
+    for (unsigned tick = 0; tick <= 64; ++tick) {
+        if (!__atomic_load_n(&gRtcOwner, __ATOMIC_ACQUIRE)) break;
+        unsigned bits = __atomic_load_n(&gRtcEvents, __ATOMIC_RELAXED) | (1u << 1);
+        if (tick >= 1) bits |= 1u << 2;
+        if (tick >= 6) bits |= 1u << 3;
+        for (unsigned i = 1; i <= 9; ++i) {
+            if (((bits & ~shown) & (1u << i)) == 0) continue;
+            cdc_boot_tile(i == 9 ? 8 : i, i == 9 ? 0xffff00ffu : 0xffffffffu);
+        }
+        shown = bits;
+        if (tick == 64 || !__atomic_load_n(&gRtcOwner, __ATOMIC_ACQUIRE)) break;
+        uint64_t deadline;
+        clock_interval_to_deadline(250, NSEC_PER_MSEC, &deadline);
+        if (assert_wait_deadline((event_t)&gRtcEvents, THREAD_UNINT, deadline) != THREAD_WAITING)
+            break;
+        if (thread_block(THREAD_CONTINUE_NULL) != THREAD_TIMED_OUT) break;
+    }
+    (void)thread_terminate(current_thread());
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+void tb710fu_rtc_begin(void)
+{
+    if (!__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE) || !gBootBars ||
+        __atomic_load_n(&gAttempted, __ATOMIC_RELAXED)) return;
+    uintptr_t empty = 0;
+    if (!__atomic_compare_exchange_n(&gRtcOwner, &empty, (uintptr_t)current_thread(),
+                                     0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    thread_t observer = THREAD_NULL;
+    cdc_boot_tile(1, 0xffffff00u);
+    if (kernel_thread_start(cdc_rtc_observer, NULL, &observer) == KERN_SUCCESS) {
+        thread_deallocate(observer);
+    } else {
+        cdc_boot_tile(1, 0xffff3030u);
+    }
+}
+
+void tb710fu_rtc_end(void)
+{
+    __atomic_store_n(&gRtcOwner, 0, __ATOMIC_RELEASE);
 }
 
 static void cdc_checkpoint(const char *label)

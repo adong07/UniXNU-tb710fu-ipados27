@@ -8,7 +8,8 @@ The strong conditional import requires the real selected transport to link;
 the worker itself requires tb710fu-cdc=1 and validates live hardware state.
 The 24A446 input path traces BSD startup on the existing GOP strip. Mark
 only outside the process list lock. Keep the original RTC wait and call
-the CDC hook only after IOKitInitializeTime returns.
+the CDC hook only after IOKitInitializeTime returns. A bounded observer
+samples publication, matching and deadline wakeups on the input build.
 Verification: apply --check on the selected post-0011 source, then actual
 arm64e compilation, BSD strong reference and final native symbol checks.
 
@@ -112,24 +113,90 @@ diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
 --- a/iokit/Kernel/IOStartIOKit.cpp
 +++ b/iokit/Kernel/IOStartIOKit.cpp
-@@ -69,6 +69,10 @@
+@@ -69,6 +69,12 @@
  #include <kern/clock.h>
  #include <sys/time.h>
  
 +#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
 +extern "C" void tb710fu_cdc_bsd_mark(unsigned);
++extern "C" void tb710fu_rtc_begin(void);
++extern "C" void tb710fu_rtc_end(void);
 +#endif
 +
  void
  IOKitInitializeTime( void )
  {
-@@ -79,6 +83,9 @@
+@@ -77,8 +83,15 @@
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
  
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_rtc_begin();
++#endif
  	IOService::waitForService(
  		IOService::resourceMatching("IORTC"), &t );
 +#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_rtc_end();
 +	tb710fu_cdc_bsd_mark(9);
 +#endif
  #if defined(__i386__) || defined(__x86_64__)
  	IOService::waitForService(
  		IOService::resourceMatching("IONVRAM"), &t );
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5156,13 +5156,25 @@
+ 	return ok;
+ }
+ 
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++extern "C" int tb710fu_rtc_waiter(void);
++extern "C" void tb710fu_rtc_event(unsigned);
++#endif
++
+ void
+ IOService::publishResource( const char * key, OSObject * value )
+ {
+ 	const OSSymbol *    sym;
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	const bool tbRtcPublish = key && !strcmp(key, "IORTC");
++	if (tbRtcPublish) { tb710fu_rtc_event(4); }
++#endif
+ 
+ 	if ((sym = OSSymbol::withCString( key))) {
+ 		publishResource( sym, value);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++		if (tbRtcPublish) { tb710fu_rtc_event(5); }
++#endif
+ 		sym->release();
+ 	}
+ }
+@@ -6768,7 +6780,14 @@
+ 		    &cancelArgs);
+ 	}
+ 
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	const bool tbRtcWait = timeout == 30ULL * kSecondScale && tb710fu_rtc_waiter();
++	if (tbRtcWait) { tb710fu_rtc_event(6); }
++#endif
+ 	LOCKWRITENOTIFY();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	if (tbRtcWait) { tb710fu_rtc_event(7); }
++#endif
+ 	do{
+ 		result = (IOService *) copyExistingServices( matching,
+ 		    kIOServiceMatchedState, kIONotifyOnce );
+@@ -6789,7 +6808,13 @@
+ 			AbsoluteTime deadline;
+ 			nanoseconds_to_absolutetime(timeout, &deadline);
+ 			clock_absolutetime_interval_to_deadline(deadline, &deadline);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++			if (tbRtcWait) { tb710fu_rtc_event(8); }
++#endif
+ 			SLEEPNOTIFYTO(&result, deadline);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++			if (tbRtcWait) { tb710fu_rtc_event(9); }
++#endif
+ 		} else {
+ 			SLEEPNOTIFY(&result);
+ 		}
