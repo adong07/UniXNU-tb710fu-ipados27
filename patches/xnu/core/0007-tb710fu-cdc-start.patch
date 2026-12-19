@@ -6,14 +6,83 @@ arch/pre-OS/macOS/device series through 0011.
 Reason: start the independent log transport before source-storage/root setup.
 The strong conditional import requires the real selected transport to link;
 the worker itself requires tb710fu-cdc=1 and validates live hardware state.
-Source: XNU bsd/kern/bsd_init.c and the device-owned CdcXnu.c startup API.
+The 24A446 input path traces BSD startup on the existing GOP strip. Mark
+only outside the process list lock. Keep the original RTC wait and call
+the CDC hook only after IOKitInitializeTime returns.
 Verification: apply --check on the selected post-0011 source, then actual
 arm64e compilation, BSD strong reference and final native symbol checks.
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -792,6 +792,12 @@
+@@ -571,6 +571,10 @@
+ bsd_init(void)
+ {
+ 	boot_progress_stage("bsd_init enter");
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	extern void tb710fu_cdc_bsd_mark(unsigned);
++	tb710fu_cdc_bsd_mark(1);
++#endif
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
+@@ -605,6 +609,9 @@
+ 	/* Initialize kauth subsystem before instancing the first credential */
+ 	bsd_init_kprintf("calling kauth_init\n");
+ 	kauth_init();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(2);
++#endif
+ 
+ 	/* kernel_task->proc = kernproc; */
+ 	set_bsdtask_info(kernel_task, (void *)kernproc);
+@@ -660,6 +667,9 @@
+ 
+ 	bsd_init_kprintf("calling get_bsdthread_info\n");
+ 	ut = current_uthread();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(3);
++#endif
+ 
+ #if CONFIG_MACF
+ 	/*
+@@ -677,6 +687,9 @@
+ 	check_policy_init(policy_check_flags);
+ #endif
+ #endif /* MAC */
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(4);
++#endif
+ 
+ 	/*
+ 	 * Make a session and group
+@@ -754,6 +767,9 @@
+ 	 */
+ 	bsd_init_kprintf("calling chgproccnt\n");
+ 	(void)chgproccnt(0, 1);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(5);
++#endif
+ 
+ 	/*
+ 	 *	Allocate a kernel submap for pageable memory
+@@ -767,6 +783,9 @@
+ 	    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+ 	    KMS_NOFAIL,
+ 	    VM_KERN_MEMORY_BSD).kmr_submap;
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(6);
++#endif
+ 
+ 	/*
+ 	 * Initialize buffers and hash links for buffers
+@@ -789,9 +808,18 @@
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(8);
++#endif
  	IOKitInitializeTime();
  
  	/* Initialize the file systems. */
@@ -26,3 +95,41 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
  	bsd_init_kprintf("calling vfsinit\n");
  	vfsinit();
  #if defined(XNU_TB710FU_SOURCE_STORAGE) && XNU_TB710FU_SOURCE_STORAGE
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -221,6 +221,10 @@
+ 	/*
+ 	 * Set up buffers, so they can be used to read disk labels.
+ 	 */
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	extern void tb710fu_cdc_bsd_mark(unsigned);
++	tb710fu_cdc_bsd_mark(7);
++#endif
+ 	bufinit();
+ }
+ 
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -69,6 +69,10 @@
+ #include <kern/clock.h>
+ #include <sys/time.h>
+ 
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++extern "C" void tb710fu_cdc_bsd_mark(unsigned);
++#endif
++
+ void
+ IOKitInitializeTime( void )
+ {
+@@ -79,6 +83,9 @@
+ 
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_bsd_mark(9);
++#endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );

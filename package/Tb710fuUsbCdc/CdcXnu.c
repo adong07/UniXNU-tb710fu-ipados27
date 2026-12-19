@@ -35,6 +35,7 @@
 void tb710fu_cdc_start(void);
 void tb710fu_cdc_start_early(void);
 void tb710fu_cdc_boot_mark(unsigned step);
+void tb710fu_cdc_bsd_mark(unsigned step);
 extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
 extern void tb710fu_dump_procs(void)
     __attribute__((weak_import));
@@ -274,7 +275,7 @@ static unsigned gBsdDeferred;
 // 1/2 bracket sched_startup, 3 follows mapping_adjust, 4/5 bracket
 // PE_init_iokit, 6 follows screen acquisition, 7 follows machine_lockdown,
 // 8 precedes bsd_init, 9 precedes the CDC call inside bsd_init.
-void tb710fu_cdc_boot_mark(unsigned step)
+static inline void cdc_boot_tile(unsigned step, uint32_t color)
 {
     if (!step || step > BootCount ||
         !__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE)) return;
@@ -283,8 +284,22 @@ void tb710fu_cdc_boot_mark(unsigned step)
     const unsigned x = BootX + (step - 1u) * BootPitch;
     for (unsigned row = 0; row < BarRows; ++row)
         for (unsigned col = 0; col < BootWidth; ++col)
-            pixels[row * (BarStride / 4u) + x + col] = 0xffff00ffu;
+            pixels[row * (BarStride / 4u) + x + col] = color;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void tb710fu_cdc_boot_mark(unsigned step)
+{
+    cdc_boot_tile(step, 0xffff00ffu);
+}
+
+// Repaint the existing strip in green as BSD advances. No extra mapping.
+// 1 entry, 2 kauth ready, 3/4 around MAC init, 5 process accounting ready,
+// 6 pageable submap ready, 7 before bufinit, 8 before IOKitInitializeTime,
+// 9 after the RTC wait. The last tile returns to magenta after calendar init.
+void tb710fu_cdc_bsd_mark(unsigned step)
+{
+    cdc_boot_tile(step, 0xff00ff00u);
 }
 
 void tb710fu_cdc_start_early(void)
