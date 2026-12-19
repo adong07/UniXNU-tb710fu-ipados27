@@ -1,0 +1,4 @@
+interface:
+  display_name: "TB710FU 触控验收"
+  short_description: "分阶段检查芯片识别、事件窗口和物理触摸的实机验证证据"
+  default_prompt: "使用 $tb710fu-touch 检查同一内核的触控阶段，说明是否已有真实触点证据。"

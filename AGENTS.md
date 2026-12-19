@@ -1,5 +1,7 @@
 # Working Rules (`UniXNU-tb710fu` Clean-Room `dev`)
 
+> For TB710FU iPadOS 27 24A446 slot B community work, read [the participation guide](community/README.md) after STATUS.md. Before any device test, require all three project skills installed, checked and enabled, the [preflight checks](community/skills/tb710fu-port/references/preflight.md) and current owner authorization. Otherwise stay offline. Historical slot A and initialization instructions do not apply.
+
 Read `STATUS.md` first (hard limit <= 80 lines). Historical context lives read-only in `archive/codex-dirty-cb03cb2` (`cb03cb2`).
 
 ## 1. Four-Tier Authority Hierarchy (Read-Only References)

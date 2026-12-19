@@ -1,5 +1,7 @@
 # TB710FU · iPadOS 27 (24A446) 移植工程入口
 
+> **2026-12-19 · TB710FU 六核版 B 槽请从 [中文联合验证入口](community/README.md) 开始。** 实机前必须安装、核对并启用三份项目技能。当前仅开放离线复核。下方是历史资料，A 槽、初始化及旧刷机命令均不适用于本轮，切勿照做。
+
 目标：给联想小新 Pad Pro GT（TB710FU / SM8650Q-AB 六核 / 8 GB RAM + 128 GB UFS）**免解锁刷入 iPadOS 27**。
 
 > **出处与版权**：本工程硬件层源自 `github.com/limingerf/UniXNU-tb710fu`（作者 limingerf），该仓在导出时**无 LICENSE 文件**；UniXNU core 为 BSD-2-Clause-Patent。本工程为非商业个人研究，完整逐项出处见 **[ATTRIBUTION.md](ATTRIBUTION.md)**，许可证见 [LICENSE](LICENSE)。若你是权利人并要求移除，请开 issue，我会立即处理。

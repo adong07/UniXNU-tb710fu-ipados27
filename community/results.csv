@@ -1,0 +1,58 @@
+record,run,mode,event,cdc_s,fastboot_s,outcome,observation
+E01,49973118961,trace_fixed,boot,,,panic,阶段8后字符串构造异常
+E02,49973118961,strings_trace,boot,,,blocked,SCRD name matching 失败
+E03,49973118961,match_trace,boot,,,blocked,IOAVFamily 字典构造异常
+E04,49973118961,dict_trace,boot,,,blocked,NativeLegacyDisplay 初始化异常
+E05,49973118961,display_trace,boot,,,no_cdc,65秒未见串口且出现 externalMethod 报错
+E06,49973118961,client_trace,boot,,,no_cdc,65秒未见串口且定位到图形客户端探测
+E07,49973118961,probeoff_trace,boot,26,,panic,约26秒串口可用但根卷未就绪且存储写线程阻塞
+E08,49973118961,probeoff_clean,boot,,,panic,无屏幕日志仍复现根卷问题
+E09,49973118961,storage_apfs_display_clean,boot,24.9,,panic,根卷与显示通过后在启动用户态时异常
+E10,49973118961,userspace_control,boot,24.9,,blocked,已见 dyld 仍有映射问题
+E11,49987297328,p143_clean,boot,,,no_cdc,超时且照片不能确认内核入口
+E11b,49987297328,p143_amp_clean,boot,25.0,,cdc,六核拓扑修正后用户态启动完成 仍使用 seed
+E12,49987297328,p143_amp_initdata,boot,,,no_cdc,历史特批首次65秒无串口后回 fastboot 禁止复用
+E13,49987297328,p143_amp_clean,restore,25.0,,cdc,原 Data 挂载但仍有只读 seed 问题
+E14,49987297328,p143_amp_initdata,boot,,,lock,历史单独授权后见时钟锁屏 禁止复用
+E15,49987297328,p143_amp_clean,restore,,,cdc,原 Data 检查点恢复
+E16,50016681157,p144b_home,boot,,,no_cdc,65秒超时
+E17,50016681157,p144b_home,restart,,,no_cdc,65秒超时
+E18,49987297328,p143_amp_clean,restore,,,no_cdc,回退后首次也未见串口
+E19,49987297328,p143_amp_clean,restart,25.0,,lock,后续三份样本跨约220秒
+3,50195862655,home,boot,24.930,,desktop,自动虚拟 Home 黑底仅设置
+5,50195862655,snapshot,boot,24.897,,cdc,原 Data 和界面进程可见
+8,50211862468,bus,boot,24.940,,bus,ready 与 restored 均为1 未发 SPI
+10a,50211862468,identify,boot,,33.251,no_cdc,自动回 fastboot
+10b,50211862468,identify,restart,24.937,,identify,identify=0 restored=1 prepare=1
+12a,50211862468,touch,boot,,44.910,no_cdc,自动回 fastboot
+12b,50211862468,touch,restart,24.953,,zero_reports,7500次采样 零报告 零错误 无手指响应
+15a,50218334924,touch,boot,,33.246,no_cdc,首次控制台截断 B余6
+15b,50218334924,touch,restart,,33.223,no_cdc,B余5
+15c,50218334924,touch,restart,,33.238,no_cdc,B余4
+16,50195862655,home,restore,24.947,,cdc,旧内核对照
+18,50218334924,home,control,,33.225,no_cdc,同内核关闭物理触控仍复现
+19,50195862655,home,restore,24.929,,cdc,原 Data 与 Early boot complete
+23a,50231289902,touch,boot,,33.267,no_cdc,去掉新增轮询统计
+23b,50231289902,touch,restart,,33.212,no_cdc,同一镜像
+24,50231289902,touch_single,control,,,timeout,65秒未见串口和 fastboot
+25-26,50195862655,home,restore,24.930,,lock,已提交虚拟按键仍停锁屏
+29-30,50236429982,manual,boot,24.960,,desktop,单次手动虚拟 Home 后黑底仅设置
+34,50236429982,snapshot,boot,,33.301,no_cdc,同内核不同模式
+35,50236429982,snapshot,restart,,44.880,no_cdc,同镜像
+39,50243877178,snapshot,boot,,44.895,no_cdc,无法取得本次串口证据
+40,50243877178,snapshot,cold,,,reported,机主报告冷启动仍回 fastboot 无主机时间线
+41,50195862655,snapshot,control,,44.970,no_cdc,曾成功的快照也失败
+44,50236429982,manual,restore,24.923,,lock,时钟锁屏 未触发 Home
+47-48,50236429982,manual_apps,boot,24.951,,desktop,早期采集截断 另有状态与机主确认 仍仅设置
+62-65,50424969942,snapshot,boot,25.130,,lock,4青4白 读数通过 时钟走动
+66,50424969942,bus,boot,,33.245,no_cdc,同内核总线版无串口
+69,50428908364,snapshot,preflight,,,stop,电量检查未通过 未刷
+70,50428908364,snapshot,preflight,,,stop,重连后电量检查未通过 未刷
+71-72,50428908364,snapshot,boot,,44.837,no_cdc,2青
+75,50438325879,snapshot,preflight,,,stop,电量检查未通过 未刷
+76-77,50438325879,snapshot,boot,,44.811,no_cdc,2青4黄
+82-83,50445414552,snapshot,boot,,44.789,no_cdc,1青未变绿
+88-89,50449397286,snapshot,boot,,44.856,no_cdc,1青8紫红
+95-96,50452669556,snapshot,boot,,44.848,no_cdc,1青8绿
+101-102,50457174522,snapshot,boot,,45.039,no_cdc,1青 右组 WGGWWWWW.
+107-108,50463561895,snapshot,boot,,44.839,no_cdc,中央 GMC.. 右组 WGGWWWWW. 65.041秒监听结束

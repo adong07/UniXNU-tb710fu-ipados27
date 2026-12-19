@@ -1,0 +1,4 @@
+interface:
+  display_name: "TB710FU 联合开发"
+  short_description: "核对六核版设备与镜像来源、回退条件、测试阶段和每轮停止要求"
+  default_prompt: "使用 $tb710fu-port 只读复核当前构建与设备前置条件，列出还缺哪些证据。"

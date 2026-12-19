@@ -1,0 +1,4 @@
+interface:
+  display_name: "TB710FU 启动判读"
+  short_description: "根据实验版本和实际色块位置复核启动录像与串口时间线的证据"
+  default_prompt: "使用 $tb710fu-evidence 按构建号判读色块和 USB 时间线，区分已知与未知。"
