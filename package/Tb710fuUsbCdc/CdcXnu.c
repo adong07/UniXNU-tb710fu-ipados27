@@ -192,26 +192,43 @@ static struct {
 enum {
     BarStride = 12800, BarRow = 1920, BarRows = 32, BarWidth = 96,
     BarPitch = 144, BarX = 128, BarCount = 8,
+    WaitX = BarX + (BarCount + 2) * BarPitch, WaitCount = 5,
+    WaitEnd = WaitX + (WaitCount - 1) * BarPitch + BarWidth,
     BarBytes = BarRows * BarStride
 };
+_Static_assert(WaitX > BarX + BarCount * BarPitch + BarWidth &&
+               WaitEnd <= BarStride / 4 && WaitEnd <= 3200, "separate wait marks must fit");
 _Static_assert(BarRow + BarRows <= 2000 && BarX + BarCount * BarPitch + BarWidth <= 3200,
                "all eight bars and the failure mark must fit in GOP");
 _Static_assert((BarRow * BarStride) % 16384 == 0 && BarBytes % 16384 == 0, "page alignment");
 static volatile uint32_t *gBootBars;
 
-static void cdc_bar(unsigned step)
+static void cdc_tile(unsigned x, uint32_t color)
 {
     volatile uint32_t *pixels = gBootBars;
-    if (!pixels || !step || step > BarCount + 1u) return;
+    if (!pixels || x < BarX || x > WaitEnd - BarWidth) return;
+    for (unsigned row = 0; row < BarRows; ++row)
+        for (unsigned col = 0; col < BarWidth; ++col)
+            pixels[row * (BarStride / 4u) + x + col] = color;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void cdc_bar(unsigned step)
+{
+    if (!step || step > BarCount + 1u) return;
     // Four cyan and four white tiles. Red to the right means
     // cdc_prepare returned failure, rather than hanging inside the last step.
     const unsigned x = BarX + (step - 1u) * BarPitch;
     const uint32_t color = step > BarCount ? 0xffff3030u :
                            step <= 4u ? 0xff00ffffu : 0xffffffffu;
-    for (unsigned row = 0; row < BarRows; ++row)
-        for (unsigned col = 0; col < BarWidth; ++col)
-            pixels[row * (BarStride / 4u) + x + col] = color;
-    __asm__ volatile("dsb sy" ::: "memory");
+    cdc_tile(x, color);
+}
+
+// The yellow group is independent of the original prepare/failure strip.
+static void cdc_wait_bar(unsigned step)
+{
+    if (!step || step > WaitCount) return;
+    cdc_tile(WaitX + (step - 1u) * BarPitch, 0xffffff00u);
 }
 
 static void cdc_open_bars(void)
@@ -231,7 +248,7 @@ static void cdc_open_bars(void)
     gBootBars = (volatile uint32_t *)mapped;
     // Clear only the strip we own, so a retained frame cannot add stages.
     for (unsigned row = 0; row < BarRows; ++row)
-        for (unsigned x = BarX; x < BarX + BarCount * BarPitch + BarWidth; ++x)
+        for (unsigned x = BarX; x < WaitEnd; ++x)
             gBootBars[row * (BarStride / 4u) + x] = 0xff000000u;
     cdc_bar(1);
 }
@@ -1897,8 +1914,10 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     cdc_log("TB710FU CDC: worker gic=%u timer=%llu cntv_ctl=%llx irq=%u\n",
            armcpu_gic_ready, (unsigned long long)armcpu_timer_interrupts,
            (unsigned long long)timer_ctl, (unsigned)ml_get_interrupts_enabled());
+    cdc_wait_bar(1);
     printf("TB710FU CDC: worker entered gic=%u irq=%u\n", armcpu_gic_ready,
            (unsigned)ml_get_interrupts_enabled());
+    cdc_wait_bar(2);
     cdc_checkpoint("cdcentry");
     /* On 6-core SMP, tb710fu_cdc_start() is queued right before
      * native_source_storage_start(). Defer CDC SMMU/GCC takeover by 1500 ms
@@ -1907,16 +1926,20 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     int ss_enabled = 0;
     if (PE_parse_boot_argn("native-source-storage", &ss_enabled, sizeof(ss_enabled)) && ss_enabled == 1) {
         uint64_t ss_deadline;
+        cdc_wait_bar(3);
         clock_interval_to_deadline(1500u, NSEC_PER_MSEC, &ss_deadline);
+        cdc_wait_bar(4);
+        // Keep the wait assertion and the actual block adjacent.
         (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, ss_deadline);
         thread_block(THREAD_CONTINUE_NULL);
+        cdc_wait_bar(5);
     }
     cdc_log("TB710FU CDC: image %s\n", TB710FU_CDC_IMAGE);
     cdc_bar(3);
     const int ready = cdc_prepare(&gCdc);
     __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
     cdc_bar(ready ? 8u : 9u);
-    if (gBootBars) cdc_log("TB710FU CDC: input bars active ready=%d\n", ready);
+    if (gBootBars) cdc_log("TB710FU CDC: input bars active ready=%d wait_trace=1\n", ready);
     printf("TB710FU CDC: prepare ready=%d stage=%s failure=%s\n", ready,
            gStage ? gStage : "-", gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
