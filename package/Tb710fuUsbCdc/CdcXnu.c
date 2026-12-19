@@ -350,6 +350,73 @@ int tb710fu_rtc_waiter(void)
     return owner && owner == (uintptr_t)current_thread();
 }
 
+// Sample only while the RTC observer owns the strip. Never use a kernel
+// pointer, register value or message text as a displayed identifier.
+// Five independent slots: one in the gap before the yellow group,
+// four in the gaps between its tiles. Leave all worker pixels untouched.
+static unsigned gRtcPanic;
+static uint64_t gRtcTimerBase;
+void tb710fu_rtc_panic(const char *message);
+
+static int cdc_rtc_visible(void)
+{
+    return __atomic_load_n(&gRtcOwner, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gAttempted, __ATOMIC_ACQUIRE);
+}
+
+_Static_assert(BarPitch == 144 && BarWidth == 96 && WaitCount == 5,
+               "RTC observations need the original five gaps");
+static void cdc_rtc_slot(unsigned n, uint32_t color)
+{
+    if (!n || n > 5 || !cdc_rtc_visible()) return;
+    volatile uint32_t *pixels = gBootBars;
+    if (!pixels) return;
+    const unsigned x = n == 1 ? WaitX - BarPitch :
+                       WaitX + (n - 2u) * BarPitch + BarWidth + 4u;
+    for (unsigned row = 0; row < BarRows; ++row)
+        for (unsigned col = 0; col < 40; ++col)
+            pixels[row * (BarStride / 4u) + x + col] = color;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int cdc_rtc_contains(const char *s, const char *word)
+{
+    for (unsigned j = 0; j < 255 && s[j]; ++j) {
+        unsigned i = 0;
+        while (word[i] && j + i < 255 && s[j + i] &&
+               (s[j + i] == word[i] || (s[j + i] >= 'A' && s[j + i] <= 'Z' &&
+                s[j + i] + ('a' - 'A') == word[i]))) ++i;
+        if (!word[i]) return 1;
+    }
+    return 0;
+}
+
+// The first call precedes formatting. The second uses the existing
+// bounded local message. A nested panic must not start another scan.
+void tb710fu_rtc_panic(const char *message)
+{
+    if (!cdc_rtc_visible()) return;
+    unsigned expected = message ? 1u : 0u;
+    if (!__atomic_compare_exchange_n(&gRtcPanic, &expected, expected + 1u,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (!message) {
+        cdc_rtc_slot(4, 0xffff3030u);
+        return;
+    }
+    unsigned color = 0xffffffffu;
+    if (cdc_rtc_contains(message, "spinlock") || cdc_rtc_contains(message, "mutex") ||
+        cdc_rtc_contains(message, "deadlock") || cdc_rtc_contains(message, "lck_"))
+        color = 0xffff00ffu;
+    else if (cdc_rtc_contains(message, "interrupt") || cdc_rtc_contains(message, "ipi"))
+        color = 0xff00ffffu;
+    else if (cdc_rtc_contains(message, "timeout") || cdc_rtc_contains(message, "timer") ||
+             cdc_rtc_contains(message, "watchdog")) color = 0xffffff00u;
+    else if (cdc_rtc_contains(message, "abort") || cdc_rtc_contains(message, "fault") ||
+             cdc_rtc_contains(message, "exception")) color = 0xffff3030u;
+    else if (cdc_rtc_contains(message, "assert")) color = 0xff00ff00u;
+    cdc_rtc_slot(5, color);
+}
+
 static void cdc_rtc_observer(void *arg, wait_result_t result)
 {
     (void)arg;
@@ -370,10 +437,23 @@ static void cdc_rtc_observer(void *arg, wait_result_t result)
         shown = bits;
         if (tick == 64 || !__atomic_load_n(&gRtcOwner, __ATOMIC_ACQUIRE)) break;
         uint64_t deadline;
+        if (!tick && cdc_rtc_visible()) {
+            cdc_rtc_slot(1, ml_get_interrupts_enabled() ? 0xff00ff00u : 0xffff3030u);
+            const uint64_t now = armcpu_timer_interrupts;
+            cdc_rtc_slot(2, now != gRtcTimerBase ? 0xff00ff00u :
+                     now ? 0xffffffffu : 0xffff00ffu);
+        }
         clock_interval_to_deadline(250, NSEC_PER_MSEC, &deadline);
-        if (assert_wait_deadline((event_t)&gRtcEvents, THREAD_UNINT, deadline) != THREAD_WAITING)
+        if (!tick && cdc_rtc_visible()) cdc_rtc_slot(3, 0xff00ffffu);
+        if (assert_wait_deadline((event_t)&gRtcEvents, THREAD_UNINT, deadline) != THREAD_WAITING) {
+            if (cdc_rtc_visible()) cdc_rtc_slot(3, 0xffff3030u);
             break;
-        if (thread_block(THREAD_CONTINUE_NULL) != THREAD_TIMED_OUT) break;
+        }
+        if (thread_block(THREAD_CONTINUE_NULL) != THREAD_TIMED_OUT) {
+            if (cdc_rtc_visible()) cdc_rtc_slot(3, 0xffff00ffu);
+            break;
+        }
+        if (!tick && cdc_rtc_visible()) cdc_rtc_slot(3, 0xff00ff00u);
     }
     (void)thread_terminate(current_thread());
     thread_block(THREAD_CONTINUE_NULL);
@@ -386,6 +466,7 @@ void tb710fu_rtc_begin(void)
     uintptr_t empty = 0;
     if (!__atomic_compare_exchange_n(&gRtcOwner, &empty, (uintptr_t)current_thread(),
                                      0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    gRtcTimerBase = armcpu_timer_interrupts;
     thread_t observer = THREAD_NULL;
     cdc_boot_tile(1, 0xffffff00u);
     if (kernel_thread_start(cdc_rtc_observer, NULL, &observer) == KERN_SUCCESS) {

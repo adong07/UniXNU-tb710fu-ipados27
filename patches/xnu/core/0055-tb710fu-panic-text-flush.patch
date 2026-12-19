@@ -2,7 +2,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 index 9d91f16..0eeace4 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1266,6 +1266,28 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1266,6 +1266,35 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  		panic_spin_forever();
  	}
  
@@ -17,10 +17,17 @@ index 9d91f16..0eeace4 100644
 +		extern void boot_log_panic_flush(void) __attribute__((weak_import));
 +		char tb_panic_msg[256];
 +		va_list tb_panic_ap;
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++		extern void tb710fu_rtc_panic(const char *);
++		tb710fu_rtc_panic(NULL);
++#endif
 +
 +		va_copy(tb_panic_ap, *panic_args);
 +		vsnprintf(tb_panic_msg, sizeof(tb_panic_msg), panic_format_str, tb_panic_ap);
 +		va_end(tb_panic_ap);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++		tb710fu_rtc_panic(tb_panic_msg);
++#endif
 +		printf("exec-trace: PANIC cpu=%u caller=0x%lx: %s\n",
 +		    (unsigned) cpu_number(), panic_caller, tb_panic_msg);
 +		if (&boot_log_panic_flush) {
