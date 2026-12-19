@@ -34,6 +34,7 @@
 
 void tb710fu_cdc_start(void);
 void tb710fu_cdc_start_early(void);
+void tb710fu_cdc_boot_mark(unsigned step);
 extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
 extern void tb710fu_dump_procs(void)
     __attribute__((weak_import));
@@ -195,6 +196,8 @@ enum {
     BarPitch = 144, BarX = 128, BarCount = 8,
     WaitX = BarX + (BarCount + 2) * BarPitch, WaitCount = 5,
     WaitEnd = WaitX + (WaitCount - 1) * BarPitch + BarWidth,
+    BootX = 2304, BootPitch = 96, BootWidth = 64, BootCount = 9,
+    BootEnd = BootX + (BootCount - 1) * BootPitch + BootWidth,
     BarBytes = BarRows * BarStride
 };
 _Static_assert(WaitX > BarX + BarCount * BarPitch + BarWidth &&
@@ -202,6 +205,8 @@ _Static_assert(WaitX > BarX + BarCount * BarPitch + BarWidth &&
 _Static_assert(BarRow + BarRows <= 2000 && BarX + BarCount * BarPitch + BarWidth <= 3200,
                "all eight bars and the failure mark must fit in GOP");
 _Static_assert((BarRow * BarStride) % 16384 == 0 && BarBytes % 16384 == 0, "page alignment");
+_Static_assert(WaitEnd < BootX && BootWidth < BootPitch &&
+               BootEnd <= BarStride / 4 && BootEnd <= 3200, "bootstrap marks must fit");
 static volatile uint32_t *gBootBars;
 
 static void cdc_tile(unsigned x, uint32_t color)
@@ -264,6 +269,24 @@ static void cdc_open_bars(void)
 // leave the one-shot worker claim and both deadlines to BSD patch 0007.
 // A missing console must not change which hook queues the thread.
 static unsigned gBsdDeferred;
+
+// Only the bootstrap thread writes this strip, before the BSD worker claim.
+// 1/2 bracket sched_startup, 3 follows mapping_adjust, 4/5 bracket
+// PE_init_iokit, 6 follows screen acquisition, 7 follows machine_lockdown,
+// 8 precedes bsd_init, 9 precedes the CDC call inside bsd_init.
+void tb710fu_cdc_boot_mark(unsigned step)
+{
+    if (!step || step > BootCount ||
+        !__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE)) return;
+    volatile uint32_t *pixels = gBootBars;
+    if (!pixels) return;
+    const unsigned x = BootX + (step - 1u) * BootPitch;
+    for (unsigned row = 0; row < BarRows; ++row)
+        for (unsigned col = 0; col < BootWidth; ++col)
+            pixels[row * (BarStride / 4u) + x + col] = 0xffff00ffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 void tb710fu_cdc_start_early(void)
 {
     int enabled = 0, storage = 0;
@@ -273,6 +296,13 @@ void tb710fu_cdc_start_early(void)
         cdc_input_mode() &&
         PE_parse_boot_argn("native-source-storage", &storage, sizeof(storage)) && storage == 1) {
         cdc_open_bars();
+        if (gBootBars) {
+            // Clear retained bootstrap marks before publishing the mapping.
+            for (unsigned row = 0; row < BarRows; ++row)
+                for (unsigned x = BootX; x < BootEnd; ++x)
+                    gBootBars[row * (BarStride / 4u) + x] = 0xff000000u;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
         __atomic_store_n(&gBsdDeferred, 1u, __ATOMIC_RELEASE);
         return;
     }

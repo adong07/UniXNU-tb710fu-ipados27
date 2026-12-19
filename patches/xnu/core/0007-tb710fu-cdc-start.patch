@@ -13,12 +13,14 @@ arm64e compilation, BSD strong reference and final native symbol checks.
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -792,6 +792,10 @@
+@@ -792,6 +792,12 @@
  	IOKitInitializeTime();
  
  	/* Initialize the file systems. */
 +#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
 +	extern void tb710fu_cdc_start(void);
++	extern void tb710fu_cdc_boot_mark(unsigned);
++	tb710fu_cdc_boot_mark(9);
 +	tb710fu_cdc_start();
 +#endif
  	bsd_init_kprintf("calling vfsinit\n");

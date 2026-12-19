@@ -1,24 +1,13 @@
-Subject: [PATCH] tb710fu start the CDC log transport before PE_init_iokit
+Subject: [PATCH] tb710fu mark bootstrap progress before the BSD CDC hook
 
-Reason: this port stops inside IOKit's IODeviceTreeAlloc, which runs in
-kernel_bootstrap_thread(). The existing start hook (0007) only calls
-tb710fu_cdc_start() from bsd_init(), i.e. after that point, so every kprintf from the
-IOKit bring-up is unobservable. Starting the transport at the head of this thread makes
-the whole IOKit/BSD path readable over USB CDC.
-
-This revision replaces the previous one, which never applied and could never have
-linked: it anchored on a context that a later patch had changed, and it called
-boot_progress_stage -- a symbol this tree does not define (zzz-boot-progress is not in
-the arch series). The two ends of the call now use tb710fu_cs1/tb710fu_cs2, which live
-in package/Tb710fuUsbCdc/CdcXnu.c, so the reporter can show whether the call was even
-reached while the CDC port itself is still down.
-
-Placement: after load_context(), before sched_startup(). The marked 24A446 input
-experiment reserves this hook for the first tile and queues CDC from 0007.
+The normal CDC path queues its worker before PE_init_iokit. The 24A446
+input experiment keeps the early mapping and defers the queue to 0007.
+Keep cs1/early/cs2 intact. The first separate mark is after idle thread
+creation. See CdcXnu.c for the nine marks and the deferred-mode guard.
 
 --- a/osfmk/kern/startup.c	2026-12-13 17:33:30.843153488 +0800
 +++ b/osfmk/kern/startup.c	2026-12-13 17:33:31.204553311 +0800
-@@ -705,6 +705,26 @@
+@@ -705,6 +705,27 @@
  {
  	processor_t processor = current_processor();
  
@@ -30,11 +19,12 @@ experiment reserves this hook for the first tile and queues CDC from 0007.
 +	 * single callback cannot be mistaken for the second one on a kernel
 +	 * built without both hooks.
 +	 *
-+	 * Marks are tb710fu_cs1/cs2, defined in package/Tb710fuUsbCdc/CdcXnu.c and
-+	 * hooked by the early-report reporter, so the two ends of this call are
-+	 * visible on screen even when the CDC port never enumerates.
++	 * cs1 and cs2 in CdcLinkFallbacks.c are external reporter hooks.
++	 * They do not draw the input marks. Leave the idle thread creation
++	 * path unchanged until the first scheduler mark.
 +	 */
 +	extern void tb710fu_cdc_start_early(void);
++	extern void tb710fu_cdc_boot_mark(unsigned);
 +	extern void tb710fu_cs1(void);
 +	extern void tb710fu_cs2(void);
 +	tb710fu_cs1();
@@ -45,3 +35,71 @@ experiment reserves this hook for the first tile and queues CDC from 0007.
  #if HAS_UPSI_FAILURE_INJECTION
  	check_for_failure_injection(XNU_STAGE_SCHEDULER_START);
  #endif
+@@ -722,7 +743,13 @@
+ 	 * Start up the scheduler services.
+ 	 */
+ 	kernel_bootstrap_thread_log("sched_startup");
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(1);
++#endif
+ 	sched_startup();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(2);
++#endif
+ 
+ 	/*
+ 	 * Thread lifecycle maintenance (teardown, stack allocation)
+@@ -748,6 +775,9 @@
+ 	 */
+ 	kernel_bootstrap_thread_log("mapping_adjust");
+ 	mapping_adjust();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(3);
++#endif
+ 
+ 	/*
+ 	 *	Create the clock service.
+@@ -799,7 +829,13 @@
+ 
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(4);
++#endif
+ 	PE_init_iokit();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(5);
++#endif
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -820,6 +856,9 @@
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+ 	initialize_screen(NULL, kPEAcquireScreen);
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(6);
++#endif
+ 
+ 	/*
+ 	 *	Initialize the shared region module.
+@@ -890,6 +929,9 @@
+ 	/* No changes to kernel text and rodata beyond this point. */
+ 	kernel_bootstrap_log("machine_lockdown");
+ 	machine_lockdown();
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(7);
++#endif
+ 
+ #ifdef CONFIG_XNUPOST
+ 	kern_return_t result = kernel_list_tests();
+@@ -919,6 +961,9 @@
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	tb710fu_cdc_boot_mark(8);
++#endif
+ 	bsd_init();
+ #endif
+ 
