@@ -185,7 +185,7 @@ static struct {
  * that names its own image costs one line and ends that. */
 #define TB710FU_CDC_IMAGE "cdc-return-2"
 
-// Temporary 24A446 snapshot display, visible even when the host never sees
+// Temporary 24A446 input display, visible even when the host never sees
 // CDC. Use only the inherited GOP described in docs/MEMORY_MAP_8GB.md.
 // The first mark precedes the worker launch. All later marks belong to the
 // worker and stop before the display thread can be queued.
@@ -217,7 +217,9 @@ static void cdc_bar(unsigned step)
 static void cdc_open_bars(void)
 {
     int touch = 0, home = -1, gop = 0;
-    if (!PE_parse_boot_argn("tb710fu-touch27", &touch, sizeof(touch)) || touch != 1 ||
+    // Same pre-USB milestones for snapshot (1), identify (2), touch (3)
+    // and bus (4). No touch controller access occurs in this path.
+    if (!PE_parse_boot_argn("tb710fu-touch27", &touch, sizeof(touch)) || touch < 1 || touch > 4 ||
         !PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home)) || home != 0 ||
         !PE_parse_boot_argn("tb710fu-gop", &gop, sizeof(gop)) || gop != 1) return;
     PE_Video video = {0};
@@ -1914,7 +1916,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     const int ready = cdc_prepare(&gCdc);
     __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
     cdc_bar(ready ? 8u : 9u);
-    if (gBootBars) cdc_log("TB710FU CDC: snapshot bars active ready=%d\n", ready);
+    if (gBootBars) cdc_log("TB710FU CDC: input bars active ready=%d\n", ready);
     printf("TB710FU CDC: prepare ready=%d stage=%s failure=%s\n", ready,
            gStage ? gStage : "-", gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
