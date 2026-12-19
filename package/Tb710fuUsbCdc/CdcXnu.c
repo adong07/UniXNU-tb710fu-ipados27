@@ -33,6 +33,7 @@
 #endif
 
 void tb710fu_cdc_start(void);
+void tb710fu_cdc_start_early(void);
 extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
 extern void tb710fu_dump_procs(void)
     __attribute__((weak_import));
@@ -187,8 +188,8 @@ static struct {
 
 // Temporary 24A446 input display, visible even when the host never sees
 // CDC. Use only the inherited GOP described in docs/MEMORY_MAP_8GB.md.
-// The first mark precedes the worker launch. All later marks belong to the
-// worker and stop before the display thread can be queued.
+// The first mark changes from cyan to green when BSD takes over a deferred
+// launch. The worker owns subsequent marks until it queues the display.
 enum {
     BarStride = 12800, BarRow = 1920, BarRows = 32, BarWidth = 96,
     BarPitch = 144, BarX = 128, BarCount = 8,
@@ -231,14 +232,20 @@ static void cdc_wait_bar(unsigned step)
     cdc_tile(WaitX + (step - 1u) * BarPitch, 0xffffff00u);
 }
 
-static void cdc_open_bars(void)
+static int cdc_input_mode(void)
 {
     int touch = 0, home = -1, gop = 0;
     // Same pre-USB milestones for snapshot (1), identify (2), touch (3)
     // and bus (4). No touch controller access occurs in this path.
     if (!PE_parse_boot_argn("tb710fu-touch27", &touch, sizeof(touch)) || touch < 1 || touch > 4 ||
         !PE_parse_boot_argn("tb710fu-vhid", &home, sizeof(home)) || home != 0 ||
-        !PE_parse_boot_argn("tb710fu-gop", &gop, sizeof(gop)) || gop != 1) return;
+        !PE_parse_boot_argn("tb710fu-gop", &gop, sizeof(gop)) || gop != 1) return 0;
+    return 1;
+}
+
+static void cdc_open_bars(void)
+{
+    if (!cdc_input_mode()) return;
     PE_Video video = {0};
     if (PE_current_console(&video) || video.v_baseAddr != 0xd5100000ULL ||
         video.v_width != 3200 || video.v_height != 2000 || video.v_rowBytes != BarStride ||
@@ -251,6 +258,25 @@ static void cdc_open_bars(void)
         for (unsigned x = BarX; x < WaitEnd; ++x)
             gBootBars[row * (BarStride / 4u) + x] = 0xff000000u;
     cdc_bar(1);
+}
+
+// Patch 0024 runs before sched_startup. For the input experiment only,
+// leave the one-shot worker claim and both deadlines to BSD patch 0007.
+// A missing console must not change which hook queues the thread.
+static unsigned gBsdDeferred;
+void tb710fu_cdc_start_early(void)
+{
+    int enabled = 0, storage = 0;
+    if (__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gAttempted, __ATOMIC_ACQUIRE)) return;
+    if (PE_parse_boot_argn("tb710fu-cdc", &enabled, sizeof(enabled)) && enabled == 1 &&
+        cdc_input_mode() &&
+        PE_parse_boot_argn("native-source-storage", &storage, sizeof(storage)) && storage == 1) {
+        cdc_open_bars();
+        __atomic_store_n(&gBsdDeferred, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    tb710fu_cdc_start();
 }
 
 static void cdc_checkpoint(const char *label)
@@ -1939,7 +1965,8 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     const int ready = cdc_prepare(&gCdc);
     __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
     cdc_bar(ready ? 8u : 9u);
-    if (gBootBars) cdc_log("TB710FU CDC: input bars active ready=%d wait_trace=1\n", ready);
+    if (gBootBars) cdc_log("TB710FU CDC: input bars active ready=%d wait_trace=1 bsd_defer=%u\n",
+                          ready, __atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE));
     printf("TB710FU CDC: prepare ready=%d stage=%s failure=%s\n", ready,
            gStage ? gStage : "-", gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
@@ -2205,7 +2232,10 @@ void tb710fu_cdc_start(void)
         return;
     }
     if (__atomic_exchange_n(&gAttempted, 1u, __ATOMIC_ACQ_REL)) return;
-    cdc_open_bars();
+    if (__atomic_load_n(&gBsdDeferred, __ATOMIC_ACQUIRE))
+        cdc_tile(BarX, 0xff00ff00u);
+    else
+        cdc_open_bars();
     /* pl95: arm the post-root settle deadline from the actual CDC start,
      * before the worker exists, so even an instant host drain (or the
      * platform-failed path) cannot start GopDisplay before root mount and

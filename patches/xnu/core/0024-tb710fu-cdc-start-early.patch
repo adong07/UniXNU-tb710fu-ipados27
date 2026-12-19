@@ -13,8 +13,8 @@ the arch series). The two ends of the call now use tb710fu_cs1/tb710fu_cs2, whic
 in package/Tb710fuUsbCdc/CdcXnu.c, so the reporter can show whether the call was even
 reached while the CDC port itself is still down.
 
-Placement: after load_context(); sched_startup() runs a few lines below, so the worker
-is only allocated and queued here.
+Placement: after load_context(), before sched_startup(). The marked 24A446 input
+experiment reserves this hook for the first tile and queues CDC from 0007.
 
 --- a/osfmk/kern/startup.c	2026-12-13 17:33:30.843153488 +0800
 +++ b/osfmk/kern/startup.c	2026-12-13 17:33:31.204553311 +0800
@@ -24,21 +24,21 @@ is only allocated and queued here.
  
 +#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
 +	/*
-+	 * TB710FU: bring the independent CDC log transport up before
-+	 * PE_init_iokit(). This port stops inside IOKit's IODeviceTreeAlloc, and
-+	 * without CDC there is no console at all -- every failure so far had to be
-+	 * read off a framebuffer photo. The worker only allocates and queues here;
-+	 * it runs once sched_startup() below starts the scheduler.
++	 * Normally queue the CDC worker before PE_init_iokit(). The input
++	 * experiment draws its bootstrap mark here and leaves worker creation
++	 * to bsd_init(). The two entry points must remain distinct so a
++	 * single callback cannot be mistaken for the second one on a kernel
++	 * built without both hooks.
 +	 *
 +	 * Marks are tb710fu_cs1/cs2, defined in package/Tb710fuUsbCdc/CdcXnu.c and
 +	 * hooked by the early-report reporter, so the two ends of this call are
 +	 * visible on screen even when the CDC port never enumerates.
 +	 */
-+	extern void tb710fu_cdc_start(void);
++	extern void tb710fu_cdc_start_early(void);
 +	extern void tb710fu_cs1(void);
 +	extern void tb710fu_cs2(void);
 +	tb710fu_cs1();
-+	tb710fu_cdc_start();
++	tb710fu_cdc_start_early();
 +	tb710fu_cs2();
 +#endif
 +
